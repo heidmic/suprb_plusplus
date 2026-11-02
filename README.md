@@ -195,7 +195,7 @@ same parameters, defaults and module paths (`suprb.X.Y` → `suprb_cpp.X.Y`).
 ```sh
 pip install .              # builds the extension suprb_cpp._core (pybind11, requires a C++17 compiler)
 pip install -e .           # development mode
-pip install ".[test]"     # additionally installs pytest
+pip install ".[test]"     # additionally installs pytest and pandas (for the DataFrame tests)
 ```
 
 Alternatively without pip via CMake (the module is placed in `python/suprb_cpp/`):
@@ -284,6 +284,19 @@ model.pareto_front_      # SPEA2 only, otherwise None
   `matching_type=OrderedBound()`) raise `ValueError` before training.
 
 ## Example programs
+
+### Python
+
+```sh
+python examples/basic_regression.py   # fit, cross-validate, print rules, JSON round trip
+python examples/compare_sklearn.py    # RMSE vs. scikit-learn regressors on examples/ccpp.csv
+```
+
+Both are adapted from the examples of the Python reference implementation
+(https://github.com/heidmic/suprb). `SUPRB_EXAMPLES_QUICK=1` runs a short
+version; `python/tests/test_examples.py` uses it as a smoke test.
+
+### C++
 
 ```sh
 # Training: CSV without header, last column = target
@@ -377,7 +390,8 @@ include/suprb/   public headers (suprb.hpp includes everything;
                  bits.hpp: popcount for category masks, ridge.hpp: local model)
 src/             implementation (RD, ES, NS, SC, GA, SPEA2, JSON, matrix,
                  ridge.cpp: ridge solver, parallel.hpp: internal thread pool)
-examples/        suprb_example (training), suprb_predict (prediction)
+examples/        suprb_example (training), suprb_predict (prediction),
+                 basic_regression.py, compare_sklearn.py (Python)
 tests/           test_suprb.cpp, test_components.cpp, test_categorical.cpp + Python interop fixture in tests/data/
 python/src/      pybind11 bindings (bindings.cpp → suprb_cpp._core)
 python/suprb_cpp/  sklearn interface, components, JSON
