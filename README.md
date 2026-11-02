@@ -443,7 +443,8 @@ pyproject.toml, setup.py   pip build
 
 ## References
 
-- M. Heider, H. Stegherr, J. Wurth, R. Sraj, J. Hähner: *Separating Rule Discovery
-  and Global Solution Composition in a Learning Classifier System*. 2023.
-- M. Heider: Dissertation, University of Augsburg, 2025.
+- M. Heider, H. Stegherr, J. Wurth, R. Sraj, J. Hähner. 2022 *Separating Rule Discovery
+  and Global Solution Composition in a Learning Classifier System*. In Genetic and Evolutionary Computation Conference Companion (GECCO ’22 Companion). https://doi.org/10.1145/3520304.3529014.
+- M. Heider, H. Stegherr, R. Sraj, D. Pätzel, J. Wurth and J. Hähner. 2023. *SupRB in the context of rule-based machine learning methods: a comparative study*. Applied Soft Computing 147, 110706. https://doi.org/10.1016/j.asoc.2023.110706.
+- M. Heider. 2025. *Disentangling the model selection tasks for improved explainability in a rule-based machine learning system*. Dissertation, University of Augsburg. https://opus.bibliothek.uni-augsburg.de/opus4/120504.
 - Python reference: <https://github.com/heidmic/suprb>
