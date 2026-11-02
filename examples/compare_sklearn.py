@@ -10,15 +10,18 @@ Set SUPRB_EXAMPLES_QUICK=1 for a short smoke-test run.
 """
 
 import os
+import time
 from pathlib import Path
 
 import numpy as np
+from sklearn.compose import TransformedTargetRegressor
 from sklearn.ensemble import GradientBoostingRegressor, RandomForestRegressor
 from sklearn.linear_model import LinearRegression
-from sklearn.model_selection import KFold, cross_val_score
+from sklearn.metrics import root_mean_squared_error
+from sklearn.model_selection import KFold, cross_validate
 from sklearn.neighbors import KNeighborsRegressor
 from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import MinMaxScaler
+from sklearn.preprocessing import MinMaxScaler, StandardScaler
 from sklearn.tree import DecisionTreeRegressor
 
 from suprb_cpp import SupRB
@@ -34,6 +37,23 @@ QUICK_ES = dict(n_iter=100, delay=10) if QUICK else {}
 DATA = Path(__file__).with_name("concrete.csv")
 
 
+def rmse_original(pipe, X, y):
+    """RMSE in the original target unit (MW)."""
+    return root_mean_squared_error(y, pipe.predict(X))
+
+
+def rmse_standardised(pipe, X, y):
+    """RMSE in the standardised target space the regressor is trained in.
+
+    Uses the target scaler fitted on the training part of the current fold,
+    i.e. RMSE_std = RMSE_MW / sigma_train (the shift cancels out).
+    """
+    scaler = pipe[-1].transformer_
+    y_std = scaler.transform(y.reshape(-1, 1)).ravel()
+    pred_std = scaler.transform(pipe.predict(X).reshape(-1, 1)).ravel()
+    return root_mean_squared_error(y_std, pred_std)
+
+
 def load_concrete(n_samples=None, random_state=None):
     """Concrete: 8 features -> compressive strength."""
     data = np.loadtxt(DATA, delimiter=",", skiprows=1)
@@ -45,7 +65,6 @@ def load_concrete(n_samples=None, random_state=None):
 if __name__ == "__main__":
     random_state = 42
     X, y = load_concrete(n_samples=300 if QUICK else 2000, random_state=random_state)
-    y = (y - y.mean()) / y.std()  # standardised target, as in the reference
 
     suprb = SupRB(
         rule_discovery=es.ES1xLambda(
@@ -77,8 +96,18 @@ if __name__ == "__main__":
     # The scaler sits inside the pipeline so each fold is scaled on its own
     # training part only (the reference scales once up front).
     cv = KFold(n_splits=4, shuffle=True, random_state=random_state)
-    print(f"{'model':<18} {'RMSE mean':>10} {'RMSE std':>10}")
+    header = f"{'model':<18} {'RMSE [MW]':>10} {'std':>8} {'RMSE [std]':>11} {'std':>8} {'time [s]':>9}"
+    print(header)
+    print("-" * len(header))
     for name, model in models.items():
-        pipe = make_pipeline(MinMaxScaler(feature_range=(-1, 1)), model)
-        rmse = -cross_val_score(pipe, X, y, cv=cv, scoring="neg_root_mean_squared_error")
-        print(f"{name:<18} {rmse.mean():>10.4f} {rmse.std():>10.4f}")
+        pipe = make_pipeline(
+            MinMaxScaler(feature_range=(-1, 1)),
+            TransformedTargetRegressor(regressor=model, transformer=StandardScaler()),
+        )
+        # wall-clock time of the whole cross-validated pipeline (all folds:
+        # scaling, fitting, prediction and scoring)
+        start = time.perf_counter()
+        scores = cross_validate(pipe, X, y, cv=cv, scoring={"mw": rmse_original, "std": rmse_standardised})
+        elapsed = time.perf_counter() - start
+        mw, sd = scores["test_mw"], scores["test_std"]
+        print(f"{name:<18} {mw.mean():>10.4f} {mw.std():>8.4f} {sd.mean():>11.4f} {sd.std():>8.4f} {elapsed:>9.2f}")
