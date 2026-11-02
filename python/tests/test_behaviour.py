@@ -19,6 +19,7 @@ def data():
     rng = np.random.default_rng(1)
     X = rng.uniform(-1, 1, (200, 2))
     y = np.sin(3 * X[:, 0]) + X[:, 1] ** 2
+    y = (y - y.mean()) / y.std()  # SupRB expects a standardised target (X is in [-1, 1])
     return X, y
 
 

@@ -13,7 +13,8 @@ from sklearn.base import clone
 from sklearn.linear_model import Ridge
 from sklearn.model_selection import GridSearchCV, cross_val_score
 from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler
+from sklearn.compose import TransformedTargetRegressor
+from sklearn.preprocessing import MinMaxScaler, StandardScaler
 
 import suprb_cpp
 from suprb_cpp import SupRB
@@ -35,6 +36,7 @@ def data():
     rng = np.random.default_rng(0)
     X = rng.uniform(-1, 1, (300, 2))
     y = np.sin(3 * X[:, 0]) + X[:, 1] ** 2 + rng.normal(0, 0.05, 300)
+    y = (y - y.mean()) / y.std()  # SupRB expects a standardised target (X is in [-1, 1])
     return X, y
 
 
@@ -98,7 +100,11 @@ def test_deterministic_and_threads(data):
 
 def test_pipeline_cv_grid(data):
     X, y = data
-    pipe = make_pipeline(StandardScaler(), small(n_iter=3))
+    # the recommended pre-processing: X onto [-1, 1], standardised target
+    pipe = make_pipeline(
+        MinMaxScaler(feature_range=(-1, 1)),
+        TransformedTargetRegressor(regressor=small(n_iter=3), transformer=StandardScaler()),
+    )
     scores = cross_val_score(pipe, X, y, cv=3)
     assert scores.shape == (3,)
     grid = GridSearchCV(

@@ -14,7 +14,7 @@ from sklearn.base import clone
 from sklearn.compose import ColumnTransformer
 from sklearn.model_selection import GridSearchCV
 from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import OrdinalEncoder
+from sklearn.preprocessing import MinMaxScaler, OrdinalEncoder
 
 import suprb_cpp
 from suprb_cpp import SupRB
@@ -37,6 +37,7 @@ def data():
     x2 = rng.uniform(-1, 1, n)
     X = np.column_stack([x0, c, x2])
     y = np.sin(3 * x0) + OFFSET[c.astype(int)] + 0.2 * x2
+    y = (y - y.mean()) / y.std()  # SupRB expects a standardised target (X is in [-1, 1])
     return X, y
 
 
@@ -303,7 +304,7 @@ def test_pipeline_with_ordinal_encoder_and_grid_search(data):
     df = pd.DataFrame({"x0": X[:, 0], "colour": names[X[:, 1].astype(int)], "x2": X[:, 2]})
     pre = ColumnTransformer(
         [("cat", OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=np.nan), ["colour"])],
-        remainder="passthrough",
+        remainder=MinMaxScaler(feature_range=(-1, 1)),  # numeric features onto [-1, 1]
     )
     pipe = make_pipeline(pre, small(categorical_features=[0], n_iter=3))
     grid = GridSearchCV(pipe, {"suprb__unknown_category": ["dontcare", "nomatch"]}, cv=2).fit(df, y)

@@ -10,6 +10,7 @@
 #include <string>
 
 #include "suprb/json.hpp"
+#include "suprb/scaling.hpp"
 #include "suprb/suprb.hpp"
 
 using namespace suprb;
@@ -69,6 +70,7 @@ void make_data(size_t n, uint64_t seed, Matrix& X, Vector& y, size_t dims = 1) {
         }
         y[i] = s < 0 ? std::sin(3.0 * s) : 0.5 * s * s - 0.3;
     }
+    y = scaling::StandardScaler().fit_transform(y);  // X is already in [-1, 1]
 }
 
 Bounds box(Vector lower, Vector upper) {
@@ -744,6 +746,45 @@ void test_json_model_files(const Matrix& X, const Vector& y) {
 }
 }  // namespace
 
+void test_scaling() {
+    // MinMaxScaler: column-wise onto [-1, 1]; constant columns map to -1; no clipping.
+    const Matrix X = Matrix::from_rows({{0.0, 5.0, 3.0}, {10.0, 5.0, -1.0}, {5.0, 5.0, 1.0}});
+    scaling::MinMaxScaler xs;
+    const Matrix Xs = xs.fit_transform(X);
+    CHECK(Xs(0, 0) == -1.0 && Xs(1, 0) == 1.0 && Xs(2, 0) == 0.0);
+    CHECK(Xs(0, 1) == -1.0 && Xs(1, 1) == -1.0);
+    CHECK(Xs(0, 2) == 1.0 && Xs(1, 2) == -1.0 && Xs(2, 2) == 0.0);
+    CHECK(xs.transform(Matrix::from_rows({{20.0, 5.0, 3.0}}))(0, 0) == 3.0);
+    CHECK_THROWS(xs.transform(Matrix(1, 2)), std::invalid_argument);
+    CHECK_THROWS(scaling::MinMaxScaler().fit(Matrix()), std::invalid_argument);
+    CHECK_THROWS(scaling::MinMaxScaler().fit(Matrix::from_rows({{std::nan("")}})), std::invalid_argument);
+
+    // StandardScaler: zero mean, unit population variance, exact inverse.
+    const Vector y{1.0, 2.0, 3.0, 6.0};
+    scaling::StandardScaler ys;
+    const Vector z = ys.fit_transform(y);
+    double m = 0, v = 0;
+    for (double e : z) m += e;
+    for (double e : z) v += e * e;
+    CHECK(std::fabs(m) < 1e-12 && std::fabs(v / z.size() - 1.0) < 1e-12);
+    const Vector back = ys.inverse_transform(z);
+    for (size_t i = 0; i < y.size(); ++i) CHECK(std::fabs(back[i] - y[i]) < 1e-12);
+    CHECK(scaling::StandardScaler().fit({4.0, 4.0}).scale == 1.0);
+    CHECK_THROWS(scaling::StandardScaler().fit({}), std::invalid_argument);
+
+    // Text round trip and malformed files.
+    std::stringstream ss;
+    scaling::write(ss, xs, ys);
+    scaling::MinMaxScaler xr;
+    scaling::StandardScaler yr;
+    scaling::read(ss, xr, yr);
+    CHECK(xr.data_min == xs.data_min && xr.data_max == xs.data_max && yr.mean == ys.mean && yr.scale == ys.scale);
+    std::stringstream bad("not-a-scaling 1 0");
+    CHECK_THROWS(scaling::read(bad, xr, yr), std::runtime_error);
+    std::stringstream truncated("suprb-scaling 1 2\n0 1\n");
+    CHECK_THROWS(scaling::read(truncated, xr, yr), std::runtime_error);
+}
+
 int main() {
     Matrix X;
     Vector y;
@@ -763,6 +804,7 @@ int main() {
     test_ridge();
     test_json();
     test_json_model_files(X, y);
+    test_scaling();
 
     if (failures) {
         std::cerr << failures << " check(s) failed\n";

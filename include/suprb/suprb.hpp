@@ -21,6 +21,7 @@
 #include "suprb/ns.hpp"
 #include "suprb/rule.hpp"
 #include "suprb/rule_discovery.hpp"
+#include "suprb/scaling.hpp"
 #include "suprb/solution.hpp"
 #include "suprb/solution_composition.hpp"
 #include "suprb/spea2.hpp"

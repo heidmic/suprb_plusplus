@@ -11,6 +11,7 @@
 #include <filesystem>
 
 #include "suprb/json.hpp"
+#include "suprb/scaling.hpp"
 #include "suprb/suprb.hpp"
 
 #ifndef SUPRB_TEST_DATA_DIR
@@ -29,7 +30,8 @@ int failures = 0;
         }                                                                             \
     } while (0)
 
-/// Higdon & Gramacy–like 1D problem, X in [-1, 1], y standardised.
+/// Higdon & Gramacy–like 1D problem with X in [-1, 1] and a raw target; callers
+/// standardise y with a scaler fitted on the training set (see test_quality).
 void make_data(size_t n, uint64_t seed, Matrix& X, Vector& y) {
     Rng rng(seed);
     X = Matrix(n, 1);
@@ -39,12 +41,6 @@ void make_data(size_t n, uint64_t seed, Matrix& X, Vector& y) {
         X(i, 0) = x;
         y[i] = x < 0 ? std::sin(3.14159 * x) : 0.5 * x * x - 0.3 + rng.normal(0.0, 0.05);
     }
-    double mean = 0, sd = 0;
-    for (double v : y) mean += v;
-    mean /= n;
-    for (double v : y) sd += (v - mean) * (v - mean);
-    sd = std::sqrt(sd / n);
-    for (double& v : y) v = (v - mean) / sd;
 }
 
 double mse(const Vector& a, const Vector& b) { return mean_squared_error(a, b); }
@@ -110,6 +106,7 @@ void test_cross_platform_fingerprint() {
         X(i, 1) = b;
         y[i] = a * a * a - a + 0.5 * b * b + data_rng.normal(0.0, 0.05);
     }
+    y = scaling::StandardScaler().fit_transform(y);  // X is already in [-1, 1]
     uint64_t model_fp = 0xcbf29ce484222325ULL;
     for (bool ns : {false, true})
         for (bool spea2 : {false, true}) {
@@ -125,7 +122,7 @@ void test_cross_platform_fingerprint() {
     std::printf("fingerprints: rng=%016llx model=%016llx\n", static_cast<unsigned long long>(rng_fp),
                 static_cast<unsigned long long>(model_fp));
     CHECK(rng_fp == 0x4bcd4ea3afd403c4ULL);
-    CHECK(model_fp == 0x10ee79f28634ab06ULL);
+    CHECK(model_fp == 0x559f9ae396a75518ULL);
 }
 
 void test_helpers() {
@@ -323,6 +320,9 @@ int main() {
     Vector y, yt;
     make_data(400, 123, X, y);
     make_data(200, 456, Xt, yt);
+    scaling::StandardScaler y_scaler;  // fitted on the training target only
+    y = y_scaler.fit_transform(y);
+    yt = y_scaler.transform(yt);
 
     test_helpers();
     test_cross_platform_fingerprint();

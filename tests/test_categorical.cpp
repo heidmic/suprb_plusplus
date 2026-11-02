@@ -7,6 +7,7 @@
 #include <stdexcept>
 
 #include "suprb/json.hpp"
+#include "suprb/scaling.hpp"
 #include "suprb/suprb.hpp"
 
 using namespace suprb;
@@ -288,6 +289,11 @@ void test_end_to_end() {
     Vector y, yt;
     make_mixed(600, 11, X, y);
     make_mixed(400, 12, Xt, yt);
+    // x0 is already in [-1, 1] (category codes are not scaled); standardise the
+    // target with the training statistics.
+    scaling::StandardScaler y_scaler;
+    y = y_scaler.fit_transform(y);
+    yt = y_scaler.transform(yt);
 
     SupRB cat = small_model(true);
     cat.fit(X, y);

@@ -71,15 +71,25 @@ components (exercised by the Python tests) and defensive branches.
 
 ## Usage as a library
 
-Inputs should be **min-max scaled to [-1, 1]** and the target **standardized**
-(as recommended for the Python version); SupRB does not scale data itself.
+Inputs must be **min-max scaled to [-1, 1]** and the target **standardized**
+(as for the Python version): rule bounds, initialisation and mutation step
+sizes assume this range. As in Python, `SupRB::fit()` does not scale data
+itself. `suprb/scaling.hpp` (included by `suprb.hpp`) provides
+`scaling::MinMaxScaler` and `scaling::StandardScaler` with sklearn semantics;
+fit them on the training data only and apply the same transformation to new
+data. Categorical columns are codes and are not scaled.
 
 ```cpp
 #include "suprb/suprb.hpp"
 using namespace suprb;
 
-Matrix X = Matrix::from_rows(rows);   // std::vector<std::vector<double>>
-Vector y = targets;                   // std::vector<double>
+Matrix X_raw = Matrix::from_rows(rows);   // std::vector<std::vector<double>>
+Vector y_raw = targets;                   // std::vector<double>
+
+scaling::MinMaxScaler x_scaler;           // X -> [-1, 1]
+scaling::StandardScaler y_scaler;         // y -> mean 0, std 1
+Matrix X = x_scaler.fit_transform(X_raw);
+Vector y = y_scaler.fit_transform(y_raw);
 
 SupRB model;
 model.rule_discovery       = std::make_shared<rd::ES1xLambda>(1000, 20, '&', 146);
@@ -99,7 +109,8 @@ model.on_iteration = [&model](const SupRB& m, size_t it) {
 };
 
 model.fit(X, y);
-Vector pred = model.predict(X);
+// new data: same scaling as the training data, predictions back in original units
+Vector pred = y_scaler.inverse_transform(model.predict(x_scaler.transform(X_new_raw)));
 
 const Solution& best = model.elitist();   // selected rules, error, complexity
 json::dump(model, "model.json");          // Python-compatible JSON
@@ -224,6 +235,26 @@ model = SupRB(
 model.fit(X, y)          # releases the GIL during training; Ctrl+C aborts
 model.predict(X)
 model.score(X, y)        # R²
+```
+
+`X` and `y` above are already scaled. To work with raw data, put the scaling
+into the estimator so it is fitted on training data only (also per fold in
+cross-validation) and predictions are returned in the original units:
+
+```python
+from sklearn.compose import TransformedTargetRegressor
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import MinMaxScaler, StandardScaler
+
+pipe = make_pipeline(
+    MinMaxScaler(feature_range=(-1, 1)),
+    TransformedTargetRegressor(regressor=model, transformer=StandardScaler()),
+)
+pipe.fit(X_raw, y_raw).predict(X_new_raw)
+suprb = pipe[-1].regressor_  # fitted SupRB; its rules live in the scaled space
+```
+
+```python
 
 model.elitist_           # Solution(genome, error, fitness, complexity)
 model.pool_              # list of Rule(bounds, coef, intercept, error, fitness, ...)
@@ -262,14 +293,17 @@ model.pareto_front_      # SPEA2 only, otherwise None
 - **Categorical features** (see [above](#categorical-features)):
   ```python
   from sklearn.compose import ColumnTransformer
+  from sklearn.compose import TransformedTargetRegressor
   from sklearn.pipeline import make_pipeline
-  from sklearn.preprocessing import OrdinalEncoder
+  from sklearn.preprocessing import MinMaxScaler, OrdinalEncoder, StandardScaler
   from suprb_cpp.optimizer.rule.mutation import CategoryIncrease
 
   pre = ColumnTransformer(
       [("cat", OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=float("nan")), ["color"])],
-      remainder="passthrough")          # categorical column ends up first (index 0)
-  pipe = make_pipeline(pre, SupRB(categorical_features=[0], unknown_category="dontcare"))
+      remainder=MinMaxScaler(feature_range=(-1, 1)))  # categorical column ends up first (index 0)
+  pipe = make_pipeline(pre, TransformedTargetRegressor(
+      regressor=SupRB(categorical_features=[0], unknown_category="dontcare"),
+      transformer=StandardScaler()))
   ```
   `categorical_features` accepts indices, a boolean mask or, for DataFrames,
   column names. Further parameters: `categorical_cardinalities`,
@@ -299,12 +333,19 @@ version; `python/tests/test_examples.py` uses it as a smoke test.
 ### C++
 
 ```sh
-# Training: CSV without header, last column = target
-build/suprb_example train.csv model.json [X_test.csv pred.csv] [--spea2] [--ns] [--seed N] [--iter N]
+# Training: CSV (optional header line), last column = target, raw values
+build/suprb_example train.csv model.json [X_test.csv pred.csv] [--spea2] [--ns] [--seed N] [--iter N] [--no-scale]
 
-# Prediction with a saved model (C++ or Python)
-build/suprb_predict model.json X.csv pred.csv
+# Prediction with a saved model (C++ or Python); the optional scaling file
+# makes it accept raw inputs and return predictions in the original units
+build/suprb_predict model.json X.csv pred.csv [model.json.scaling]
 ```
+
+`suprb_example` fits the min-max scaling of X and the standardisation of y on
+the training file, trains on the scaled data and writes the fitted scaling to
+`model.json.scaling`; predictions in `pred.csv` are in the original units.
+`--no-scale` skips this for data that is already scaled. The JSON model itself
+always works in the scaled space (as in Python).
 
 By default, `suprb_example` uses ES (1000 steps, λ = 20, `'&'`, delay 146)
 and GA; `--spea2` and `--ns` select the alternatives.
@@ -387,7 +428,8 @@ fallback path in `random.hpp` that works without `__int128`.
 
 ```
 include/suprb/   public headers (suprb.hpp includes everything;
-                 bits.hpp: popcount for category masks, ridge.hpp: local model)
+                 bits.hpp: popcount for category masks, ridge.hpp: local model,
+                 scaling.hpp: MinMaxScaler/StandardScaler for the required scaling)
 src/             implementation (RD, ES, NS, SC, GA, SPEA2, JSON, matrix,
                  ridge.cpp: ridge solver, parallel.hpp: internal thread pool)
 examples/        suprb_example (training), suprb_predict (prediction),
