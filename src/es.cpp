@@ -1,0 +1,96 @@
+#include <algorithm>
+#include <deque>
+#include <stdexcept>
+
+#include "parallel.hpp"
+#include "suprb/es.hpp"
+
+namespace suprb::rd {
+
+namespace {
+void validate_es(char op, size_t delay, size_t n_iter, size_t lmbda) {
+    if (op != ',' && op != '+' && op != '&') throw std::invalid_argument("ES1xLambda: operator must be ',', '+' or '&'");
+    if (op == '&' && delay >= n_iter) throw std::invalid_argument("ES1xLambda: delay must be < n_iter for '&'");
+    if (lmbda == 0) throw std::invalid_argument("ES1xLambda: lmbda must be > 0");
+}
+}  // namespace
+
+ES1xLambda::ES1xLambda(size_t n_iter, size_t lmbda, char op, size_t delay,
+                       std::shared_ptr<RuleOriginGeneration> origin_generation, std::shared_ptr<RuleInit> init,
+                       std::shared_ptr<RuleMutation> mutation, std::shared_ptr<RuleSelection> selection,
+                       std::shared_ptr<RuleAcceptance> acceptance, std::shared_ptr<RuleConstraint> constraint)
+    : RuleDiscovery(n_iter, std::move(origin_generation), std::move(init), std::move(acceptance),
+                    std::move(constraint)),
+      lmbda(lmbda), op(op), delay(delay), mutation(std::move(mutation)), selection(std::move(selection)) {
+    validate_es(op, delay, n_iter, lmbda);
+}
+
+std::vector<RulePtr> ES1xLambda::optimize(const Matrix& X, const Vector& y, size_t n_rules) {
+    validate_es(op, delay, n_iter, lmbda);
+    if (!pool) throw std::logic_error("ES1xLambda: pool not set");
+    Rng rng(seed);
+    const std::vector<uint64_t> child_seeds = rng.spawn_seeds(n_rules);
+    const auto origins = (*origin_generation)(n_rules, X, y, *pool, elitist, rng);
+    const auto initial = initial_rules(origins, X, y, rng);
+
+    std::vector<RulePtr> results(n_rules);
+    detail::parallel_for(n_rules, n_jobs, [&](size_t i) {
+        Rng r(child_seeds[i]);
+        results[i] = optimize_single(X, y, initial[i], r);
+    });
+    return filter_invalid_rules(X, y, results);
+}
+
+// One (1, lambda)-ES run per start rule. Operators:
+//   ','  the best child always replaces the parent,
+//   '+'  the parent competes with its children,
+//   '&'  like ',' but stops once the last `delay` elitists brought no improvement
+//        over the oldest one; that oldest elitist is returned.
+// Children that do not match any training sample are discarded.
+RulePtr ES1xLambda::optimize_single(const Matrix& X, const Vector& y, RulePtr initial_rule, Rng& rng) const {
+    RulePtr elitist_rule = std::move(initial_rule);
+    std::deque<RulePtr> elitists;  // sliding window of the last `delay` elitists, only for '&'
+
+    std::vector<RulePtr> children;
+    children.reserve(lmbda + 1);
+    for (size_t it = 0; it < n_iter; ++it) {
+        if (op == '&') {
+            elitists.push_back(elitist_rule);
+            if (elitists.size() > delay) elitists.pop_front();
+        }
+
+        children.clear();
+        for (size_t c = 0; c < lmbda; ++c) {
+            RulePtr child = (*mutation)(*elitist_rule, rng);
+            (*constraint)(*child);
+            child->fit(X, y);
+            if (child->is_fitted && child->experience > 0) children.push_back(std::move(child));
+        }
+        if (children.empty()) continue;
+
+        if (op == '+') children.push_back(elitist_rule);
+        elitist_rule = (*selection)(children, rng, 1).at(0);
+
+        if (op == '&' && elitists.size() == delay) {
+            const double oldest = elitists.front()->fitness;
+            const bool no_improvement =
+                std::all_of(elitists.begin(), elitists.end(), [&](const RulePtr& e) { return e->fitness <= oldest; });
+            if (no_improvement) {
+                elitist_rule = elitists.front();
+                break;
+            }
+        }
+    }
+    return elitist_rule;
+}
+
+void ES1xLambda::write_params(Config& cfg, const std::string& prefix) const {
+    write_common_params(cfg, prefix);
+    cfg.add(prefix + "delay", delay);
+    cfg.add(prefix + "lmbda", lmbda);
+    write_component(cfg, prefix + "mutation", mutation.get());
+    cfg.add(prefix + "operator", std::string(1, op));
+    write_component(cfg, prefix + "selection", selection.get());
+}
+
+}  // namespace suprb::rd

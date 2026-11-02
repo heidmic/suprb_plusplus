@@ -1,0 +1,43 @@
+// SupRB C++ — rule discovery via (1,lambda)/(1+lambda)/(1&lambda) evolution strategy.
+#pragma once
+
+#include "suprb/rule_discovery.hpp"
+
+namespace suprb::rd {
+
+/// The 1xLambda evolution strategy, x in {',', '+', '&'} (Heider et al. 2023).
+///
+/// One ES run per new rule; runs are independent and executed in parallel when
+/// n_jobs > 1 (each run has its own pre-spawned random stream, so results do
+/// not depend on n_jobs).
+///
+///  ','  replace the parent by the best child in every generation
+///  '+'  the parent competes with its children
+///  '&'  like ',', but the last `delay` parents are archived; if none of them
+///       improved on the oldest one, the oldest is returned (early stop).
+struct ES1xLambda : RuleDiscovery {
+    ES1xLambda(size_t n_iter = 10000, size_t lmbda = 20, char op = '&', size_t delay = 146,
+               std::shared_ptr<RuleOriginGeneration> origin_generation = std::make_shared<SquaredError>(),
+               std::shared_ptr<RuleInit> init = std::make_shared<MeanInit>(),
+               std::shared_ptr<RuleMutation> mutation = std::make_shared<HalfnormIncrease>(1.22),
+               std::shared_ptr<RuleSelection> selection = std::make_shared<Fittest>(),
+               std::shared_ptr<RuleAcceptance> acceptance = std::make_shared<Variance>(),
+               std::shared_ptr<RuleConstraint> constraint = std::make_shared<CombinedConstraint>());
+
+    std::vector<RulePtr> optimize(const Matrix& X, const Vector& y, size_t n_rules) override;
+
+    /// Evolve a single rule starting from `initial_rule`.
+    RulePtr optimize_single(const Matrix& X, const Vector& y, RulePtr initial_rule, Rng& rng) const;
+
+    std::string class_name() const override { return "suprb.optimizer.rule.es.es.ES1xLambda"; }
+    RuleMutation* rule_mutation() const override { return mutation.get(); }
+    void write_params(Config& cfg, const std::string& prefix) const override;
+
+    size_t lmbda;
+    char op;
+    size_t delay;
+    std::shared_ptr<RuleMutation> mutation;
+    std::shared_ptr<RuleSelection> selection;
+};
+
+}  // namespace suprb::rd

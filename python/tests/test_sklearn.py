@@ -1,0 +1,255 @@
+"""Tests of the sklearn interface of SupRB C++ (run: pytest python/tests)."""
+
+import _thread
+import importlib.util
+import json
+import pickle
+import threading
+import warnings
+
+import numpy as np
+import pytest
+from sklearn.base import clone
+from sklearn.linear_model import Ridge
+from sklearn.model_selection import GridSearchCV, cross_val_score
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+
+import suprb_cpp
+from suprb_cpp import SupRB
+from suprb_cpp.optimizer.rule.es import ES1xLambda
+from suprb_cpp.optimizer.rule.mutation import HalfnormIncrease
+from suprb_cpp.optimizer.rule.ns import NoveltySearch
+from suprb_cpp.optimizer.rule.ns.novelty_calculation import ProgressiveMinimalCriteria
+from suprb_cpp.optimizer.rule.ns.novelty_search_type import MinimalCriteria
+from suprb_cpp.optimizer.solution.ga import GeneticAlgorithm
+from suprb_cpp.optimizer.solution.ga.crossover import NPoint as GANPoint
+from suprb_cpp.optimizer.solution.spea2 import StrengthParetoEvolutionaryAlgorithm2
+from suprb_cpp.rule.initialization import MeanInit
+
+HAVE_SUPRB = importlib.util.find_spec("suprb") is not None
+
+
+@pytest.fixture(scope="module")
+def data():
+    rng = np.random.default_rng(0)
+    X = rng.uniform(-1, 1, (300, 2))
+    y = np.sin(3 * X[:, 0]) + X[:, 1] ** 2 + rng.normal(0, 0.05, 300)
+    return X, y
+
+
+def small(**kw):
+    params = dict(
+        rule_discovery=ES1xLambda(n_iter=200, delay=20),
+        solution_composition=GeneticAlgorithm(n_iter=16),
+        n_iter=6,
+        verbose=0,
+        random_state=3,
+    )
+    params.update(kw)
+    return SupRB(**params)
+
+
+def small_ns_spea2(**kw):
+    return small(
+        rule_discovery=NoveltySearch(n_iter=3, novelty_calculation=ProgressiveMinimalCriteria(MinimalCriteria())),
+        solution_composition=StrengthParetoEvolutionaryAlgorithm2(n_iter=8),
+        **kw,
+    )
+
+
+# ---------------------------------------------------------------- sklearn protocol
+def test_fit_predict_score(data):
+    X, y = data
+    m = small().fit(X, y)
+    assert m.predict(X).shape == (len(X),)
+    assert m.score(X, y) > 0.8
+    assert m.n_features_in_ == 2
+    assert len(m.pool_) == 6 * 4
+    assert m.elitist_.genome.dtype == bool and m.elitist_.genome.shape == (24,)
+    assert m.input_space_.shape == (2, 2)
+    assert m.pareto_front_ is None
+
+
+def test_nested_params_clone():
+    m = small()
+    m.set_params(rule_discovery__mutation__sigma=0.5, solution_composition__crossover__n=2)
+    assert m.get_params()["rule_discovery__mutation__sigma"] == 0.5
+    c = clone(m)
+    assert c.get_params()["rule_discovery__mutation__sigma"] == 0.5
+    assert c.rule_discovery is not m.rule_discovery
+
+
+def test_default_objects_not_shared():
+    a, b = ES1xLambda(), ES1xLambda()
+    assert a.mutation is not b.mutation
+    a.set_params(mutation__sigma=0.1)
+    assert b.mutation.sigma == 1.22
+
+
+def test_deterministic_and_threads(data):
+    X, y = data
+    p1 = small(n_jobs=1).fit(X, y).predict(X)
+    p2 = small(n_jobs=1).fit(X, y).predict(X)
+    p4 = small(n_jobs=4).fit(X, y).predict(X)
+    np.testing.assert_array_equal(p1, p2)
+    np.testing.assert_array_equal(p1, p4)
+
+
+def test_pipeline_cv_grid(data):
+    X, y = data
+    pipe = make_pipeline(StandardScaler(), small(n_iter=3))
+    scores = cross_val_score(pipe, X, y, cv=3)
+    assert scores.shape == (3,)
+    grid = GridSearchCV(
+        small(n_iter=3), {"rule_discovery__mutation__sigma": [0.5, 1.22], "n_rules": [2, 4]}, cv=2, n_jobs=2
+    ).fit(X, y)
+    assert set(grid.best_params_) == {"rule_discovery__mutation__sigma", "n_rules"}
+    assert grid.best_estimator_.predict(X).shape == (len(X),)
+
+
+def test_pickle(data):
+    X, y = data
+    m = small().fit(X, y)
+    m2 = pickle.loads(pickle.dumps(m))
+    np.testing.assert_allclose(m2.predict(X), m.predict(X), rtol=0, atol=1e-12)
+    assert len(m2.pool_) == m.elitist_.genome.sum()  # pickled model keeps the elitist's rules
+    # unfitted estimator and components pickle as well
+    pickle.loads(pickle.dumps(small_ns_spea2()))
+
+
+def test_cleanup(data):
+    X, y = data
+    m = small().fit(X, y)
+    pred = m.predict(X)
+    n = int(m.elitist_.genome.sum())
+    m2 = small().fit(X, y, cleanup=True)
+    np.testing.assert_allclose(m2.predict(X), pred, atol=1e-12)
+    assert len(m2.pool_) == n
+
+
+def test_rule_views(data):
+    X, y = data
+    m = small().fit(X, y)
+    rules = [r for r, g in zip(m.pool_, m.elitist_.genome) if g]
+    assert all(r.matches(X).any() for r in rules)
+
+
+# ---------------------------------------------------------------- algorithms
+def test_ns_spea2(data):
+    X, y = data
+    m = small_ns_spea2().fit(X, y)
+    assert m.score(X, y) > 0.5
+    front = m.pareto_front_
+    assert front and all(np.shape(s.fitness) == (2,) for s in front)
+    assert np.shape(m.elitist_.fitness) == (2,)
+
+
+def test_paper_density(data):
+    # These runs are tiny, so a single seed can land on a poor model by chance.
+    # Use the median over a few seeds to check that paper_density works at all.
+    X, y = data
+    scores = []
+    for seed in range(5):
+        m = small_ns_spea2(random_state=seed)
+        m.set_params(solution_composition__paper_density=True)
+        scores.append(m.fit(X, y).score(X, y))
+    assert np.median(scores) > 0.5
+
+
+# ---------------------------------------------------------------- errors
+def test_unknown_component():
+    class RandomSearch(MeanInit):  # pretend it is a Python-only optimizer
+        _suprb_name = "suprb.optimizer.rule.rs.RandomSearch"
+
+    with pytest.raises(ValueError, match="not available in the C\\+\\+ implementation"):
+        SupRB(rule_discovery=RandomSearch()).fit(np.zeros((5, 1)), np.zeros(5))
+
+
+def test_bad_types(data):
+    X, y = data
+    with pytest.raises(ValueError, match="expected a float"):
+        small(rule_discovery=ES1xLambda(mutation=HalfnormIncrease(sigma="x"))).fit(X, y)
+    with pytest.raises(ValueError, match="expected a rule mutation"):
+        small(rule_discovery=ES1xLambda(mutation=GANPoint())).fit(X, y)
+    with pytest.raises(ValueError, match="multi-objective solution fitness"):
+        small(solution_composition=StrengthParetoEvolutionaryAlgorithm2(init=GeneticAlgorithm().init)).fit(X, y)
+    with pytest.raises(ValueError, match="Ridge"):
+        small(rule_discovery=ES1xLambda(init=MeanInit(model=Ridge(solver="sag")))).fit(X, y)
+    with pytest.raises(ValueError, match="random_state"):
+        small(random_state=np.random.RandomState(0)).fit(X, y)
+    with pytest.raises(ValueError, match="logger"):
+        small(logger=object()).fit(X, y)
+
+
+def test_graceful_error(data):
+    X, y = data
+    bad = small(rule_discovery=ES1xLambda(n_iter=200, delay=20, init=MeanInit(bounds=np.array([[-1.0, 1.0]]))))
+    with pytest.warns(UserWarning, match="error has occurred"):
+        bad.fit(X, y)  # bounds for 1 feature, data has 2
+    assert bad.is_error_
+    np.testing.assert_array_equal(bad.predict(X), 0.0)
+
+
+def test_keyboard_interrupt(data):
+    X, y = data
+    m = small(rule_discovery=ES1xLambda(n_iter=5000, delay=20), n_iter=10000)
+    threading.Timer(0.5, _thread.interrupt_main).start()
+    with pytest.raises(KeyboardInterrupt):
+        m.fit(X, y)
+
+
+def test_verbose_goes_to_python_stdout(data, capsys):
+    X, y = data
+    small(verbose=2, n_iter=2).fit(X, y)
+    assert "Statistics" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- JSON / Python interoperability
+def test_json_roundtrip(data, tmp_path):
+    X, y = data
+    m = small_ns_spea2().fit(X, y)
+    pred = m.predict(X)
+    suprb_cpp.json.dump(m, tmp_path / "m.json")
+    m2 = suprb_cpp.json.load(tmp_path / "m.json")
+    np.testing.assert_allclose(m2.predict(X), pred, atol=1e-12)
+    assert isinstance(m2.rule_discovery, NoveltySearch)
+    assert isinstance(m2.solution_composition.init.fitness, suprb_cpp.solution.fitness.NormalizedMOSolutionFitness)
+
+
+@pytest.mark.skipif(not HAVE_SUPRB, reason="Python reference package suprb not installed")
+def test_same_config_as_python_reference(data):
+    import suprb
+    import suprb.json as pj
+    from suprb.optimizer.rule.es import ES1xLambda as PES
+    from suprb.optimizer.solution.ga import GeneticAlgorithm as PGA
+
+    X, y = data
+    ref = suprb.SupRB(rule_discovery=PES(), solution_composition=PGA(), verbose=0)
+    cfg = {}
+    pj._save_config(ref, cfg)
+    m = SupRB(rule_discovery=ES1xLambda(n_iter=200), solution_composition=GeneticAlgorithm(n_iter=2), n_iter=1,
+              verbose=0).fit(X, y)
+    ours = json.loads(m.model_.config_json())
+    for key in ("rule_discovery__n_iter", "solution_composition__n_iter", "n_iter", "verbose"):
+        ours.pop(key), cfg["config"].pop(key)
+    ours.pop("matching_type"), ours.pop("matching_type__bounds"), cfg["config"].pop("matching_type")
+    assert ours == cfg["config"]
+
+
+@pytest.mark.skipif(not HAVE_SUPRB, reason="Python reference package suprb not installed")
+def test_reference_objects_and_python_load(data, tmp_path):
+    import suprb.json as pj
+    from suprb.optimizer.rule.es import ES1xLambda as PES
+    from suprb.optimizer.solution.ga import GeneticAlgorithm as PGA
+
+    X, y = data
+    m = SupRB(rule_discovery=PES(n_iter=200, delay=20), solution_composition=PGA(n_iter=16), n_iter=6, verbose=0,
+              random_state=3).fit(X, y)
+    np.testing.assert_array_equal(m.predict(X), small().fit(X, y).predict(X))
+    suprb_cpp.json.dump(m, tmp_path / "m.json")
+    try:
+        ref = pj.load(tmp_path / "m.json")
+    except TypeError as e:  # known bug of suprb 1.0.15's own loader (also for Python-written files)
+        pytest.skip(f"suprb.json.load is broken in this suprb version: {e}")
+    np.testing.assert_allclose(ref.predict(X), m.predict(X), atol=1e-12)

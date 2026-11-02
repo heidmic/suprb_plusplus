@@ -1,0 +1,153 @@
+// SupRB C++ — solutions (bit-string selections of rules from the pool).
+#pragma once
+
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "suprb/json.hpp"
+#include "suprb/matrix.hpp"
+#include "suprb/random.hpp"
+#include "suprb/rule.hpp"
+
+namespace suprb {
+
+class Solution;
+
+// ---------------------------------------------------------------- mixing
+struct MixingModel : Component {
+    /// Prediction of the given subpopulation. With `cache`, X must be the
+    /// training data the rules were fitted on (uses their stored match sets and
+    /// predictions), otherwise matching and local models are evaluated anew.
+    virtual Vector operator()(const Matrix& X, const std::vector<const Rule*>& subpopulation, bool cache) const = 0;
+};
+
+/// Weighted average of the matching rules' predictions with weights
+/// tau = experience * experience_weight / error (inverse-variance–like heuristic).
+struct ErrorExperienceHeuristic : MixingModel {
+    explicit ErrorExperienceHeuristic(double experience_weight = 1.0) : experience_weight(experience_weight) {}
+    Vector operator()(const Matrix& X, const std::vector<const Rule*>& subpopulation, bool cache) const override;
+    std::string class_name() const override { return "suprb.solution.mixing_model.ErrorExperienceHeuristic"; }
+    void write_params(Config& cfg, const std::string& prefix) const override;
+    double experience_weight;
+};
+
+// ---------------------------------------------------------------- solution fitness
+struct SolutionFitness : Component {
+    virtual bool is_multi_objective() const { return false; }
+    /// Single-objective fitness (maximised).
+    virtual double scalar(const Solution& s) const = 0;
+    /// Objectives of multi-objective fitnesses (all minimised).
+    virtual Vector objectives(const Solution& /*s*/) const { return {}; }
+    /// Maximum genome length n_rules * n_iter + n_initial_rules (set by SupRB::fit).
+    size_t max_genome_length = 1;
+};
+
+/// -(N log(error) + complexity * log(N)), N = genome length.
+struct PseudoBIC : SolutionFitness {
+    double scalar(const Solution& s) const override;
+    std::string class_name() const override { return "suprb.solution.fitness.PseudoBIC"; }
+};
+
+inline double c_norm(double complexity, double N) { return 1.0 - complexity / N; }
+
+struct ComplexitySolutionFitness : SolutionFitness {
+    explicit ComplexitySolutionFitness(double alpha) : alpha(alpha) {}
+    double scalar(const Solution& s) const override;
+    void write_params(Config& cfg, const std::string& prefix) const override { cfg.add(prefix + "alpha", alpha); }
+    virtual double combine(double x1, double x2) const = 0;
+    double alpha;
+};
+
+struct ComplexityEmary : ComplexitySolutionFitness {
+    explicit ComplexityEmary(double alpha = 0.85) : ComplexitySolutionFitness(alpha) {}
+    double combine(double x1, double x2) const override { return emary(alpha, x1, x2); }
+    std::string class_name() const override { return "suprb.solution.fitness.ComplexityEmary"; }
+};
+
+/// Default single-objective solution fitness of SupRB.
+struct ComplexityWu : ComplexitySolutionFitness {
+    explicit ComplexityWu(double alpha = 0.3) : ComplexitySolutionFitness(alpha) {}
+    double combine(double x1, double x2) const override { return wu(alpha, x1, x2); }
+    std::string class_name() const override { return "suprb.solution.fitness.ComplexityWu"; }
+};
+
+/// Two minimised objectives in [0, 1]: [complexity / N, 1 - PACC(error)].
+struct NormalizedMOSolutionFitness : SolutionFitness {
+    bool is_multi_objective() const override { return true; }
+    double scalar(const Solution& s) const override;  // not used by MO optimizers
+    Vector objectives(const Solution& s) const override;
+    std::string class_name() const override { return "suprb.solution.fitness.NormalizedMOSolutionFitness"; }
+    Vector hv_reference{1.0, 1.0};
+};
+
+// ---------------------------------------------------------------- solution
+class Solution {
+public:
+    Solution() = default;
+    Solution(std::vector<uint8_t> genome, const Pool* pool, std::shared_ptr<const MixingModel> mixing,
+             std::shared_ptr<const SolutionFitness> fitness)
+        : genome(std::move(genome)), pool(pool), mixing(std::move(mixing)), fitness_fn(std::move(fitness)) {}
+
+    /// Evaluates the solution on the training data (uses cached rule predictions).
+    Solution& fit(const Matrix& X, const Vector& y);
+    /// Mixture-of-experts prediction of the selected rules.
+    Vector predict(const Matrix& X, bool cache = false) const;
+    std::vector<const Rule*> subpopulation() const;
+
+    /// Copy with a different genome; fitted state is reset (Python: clone(genome=...)).
+    Solution with_genome(std::vector<uint8_t> g) const {
+        return Solution(std::move(g), pool, mixing, fitness_fn);
+    }
+
+    std::vector<uint8_t> genome;
+    const Pool* pool = nullptr;
+    std::shared_ptr<const MixingModel> mixing;
+    std::shared_ptr<const SolutionFitness> fitness_fn;
+
+    bool is_fitted = false;
+    double error = std::numeric_limits<double>::infinity();
+    size_t complexity = 0;
+    size_t input_size = 0;
+    double fitness = -std::numeric_limits<double>::infinity();  // single-objective
+    Vector objectives;                                            // multi-objective (minimised)
+    double internal_fitness = 0.0;                                // SPEA2 F(i) = R(i) + D(i)
+};
+
+// ---------------------------------------------------------------- initialisation
+struct SolutionInit : Component {
+    SolutionInit(std::shared_ptr<MixingModel> mixing, std::shared_ptr<SolutionFitness> fitness)
+        : mixing(mixing ? mixing : std::make_shared<ErrorExperienceHeuristic>()),
+          fitness(fitness ? fitness : std::make_shared<ComplexityWu>()) {}
+    virtual Solution operator()(const Pool& pool, Rng& rng) const = 0;
+    /// Extend the genome to the current pool size.
+    virtual void pad(Solution& s, Rng& rng) const = 0;
+    void write_params(Config& cfg, const std::string& prefix) const override;
+
+    std::shared_ptr<MixingModel> mixing;
+    std::shared_ptr<SolutionFitness> fitness;
+};
+
+struct ZeroInit : SolutionInit {
+    explicit ZeroInit(std::shared_ptr<MixingModel> mixing = nullptr, std::shared_ptr<SolutionFitness> fitness = nullptr)
+        : SolutionInit(std::move(mixing), std::move(fitness)) {}
+    Solution operator()(const Pool& pool, Rng& rng) const override;
+    void pad(Solution& s, Rng& rng) const override;
+    std::string class_name() const override { return "suprb.solution.initialization.ZeroInit"; }
+};
+
+/// Each bit is 1 with probability p.
+struct RandomInit : SolutionInit {
+    explicit RandomInit(std::shared_ptr<MixingModel> mixing = nullptr, std::shared_ptr<SolutionFitness> fitness = nullptr,
+                        double p = 0.5)
+        : SolutionInit(std::move(mixing), std::move(fitness)), p(p) {}
+    Solution operator()(const Pool& pool, Rng& rng) const override;
+    void pad(Solution& s, Rng& rng) const override;
+    std::string class_name() const override { return "suprb.solution.initialization.RandomInit"; }
+    void write_params(Config& cfg, const std::string& prefix) const override;
+    double p;
+};
+
+}  // namespace suprb

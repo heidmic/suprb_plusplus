@@ -1,0 +1,15 @@
+build/
+*.so
+*.pyd
+*.egg-info/
+__pycache__/
+.pytest_cache/
+.coverage
+
+.venv
+
+.vscode
+
+
+*zip
+examples/*.csv

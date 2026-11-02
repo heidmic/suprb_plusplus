@@ -1,0 +1,393 @@
+# SupRB C++
+
+C++17 implementation of the **Supervised Rule-based Learning System (SupRB)** following
+Heider et al. (2023) and the dissertation of M. Heider (2025). The Python
+implementation <https://github.com/heidmic/suprb> (version 1.0.15) served as the reference.
+
+SupRB alternates between two independent optimizers:
+
+1. **Rule Discovery (RD)**: Adds `n_rules` new rules per iteration
+   (interval condition + local ridge model) to a growing pool.
+   Implemented are `rd::ES1xLambda` (1,λ-ES with `','`, `'+'`, `'&'`) and `rd::NoveltySearch`
+   (MinimalCriteria, LocalCompetition, ProgressiveMinimalCriteria,
+   NoveltyFitnessPareto, NoveltyFitnessBiased; archive Novel/Random/None).
+2. **Solution Composition (SC)**: Selects a subset of the pool via a bit string;
+   the selected rules are mixed into a global prediction. Implemented are
+   `sc::GeneticAlgorithm` (Tournament, RouletteWheel, LinearRank, Random;
+   NPoint/Uniform; BitFlips; elitist archive) and
+   `sc::StrengthParetoEvolutionaryAlgorithm2` (multi-objective: error vs. complexity,
+   beta sampler for the elitist).
+
+As an extension beyond the reference, the C++ version supports **categorical
+features** (see [Categorical features](#categorical-features)).
+
+Dependencies: none apart from the C++17 standard library and threads.
+
+## Building
+
+### CMake (recommended)
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+```
+
+Options: `-DSUPRB_BUILD_TESTS=OFF`, `-DSUPRB_BUILD_EXAMPLES=OFF`,
+`-DSUPRB_BUILD_PYTHON=ON` (builds the Python module in place, see below).
+Installation (`cmake --install build`) exports the target `suprb::suprb`.
+
+### Make (without CMake)
+
+```sh
+make            # build/libsuprb.a, build/suprb_example, build/suprb_predict, build/test_*
+make test
+make coverage   # line coverage with gcov/gcovr (pip install gcovr)
+```
+
+Sanitizer run, for example:
+
+```sh
+make clean && make test CXXFLAGS="-std=c++17 -O1 -g -fsanitize=address,undefined"
+```
+
+The test for invalid weights intentionally prints `weighted_choice: negative or NaN weight`
+to stderr.
+
+### Tests
+
+| Suite | Contents |
+|---|---|
+| `tests/test_suprb.cpp` | End-to-end ES/NS × GA/SPEA2, reproducibility, `n_jobs` independence, JSON round trip, Python fixture, SC helper functions, early stopping |
+| `tests/test_categorical.cpp` | Categorical features: schema, matching, volume, one-hot ridge against an explicit design matrix, mutation/crossover, reproducibility/`n_jobs`, unknown categories, validation, JSON round trip and error cases, benefit over ordinal codes |
+| `tests/test_components.cpp` | Semantics of every RD operator (mutation, init, origin, selection, acceptance, constraints, crossover), novelty search types/archives/computations, all RD configurations as smoke tests, errors in worker threads, input validation, console output per `verbose` level, ridge fallback for singular systems, JSON parser/formatting/error cases, history/messages/`request_stop` |
+| `python/tests/test_sklearn.py` | sklearn protocol, Pipeline/CV/GridSearch, pickle, threads, KeyboardInterrupt, Python interop |
+| `python/tests/test_categorical.py` | Categorical features via Python: rule views against the model (including unknown codes), specification by index/mask/name, cardinalities, `dontcare`/`nomatch`, NaN handling, parameter validation, both mutation operators and the default, JSON/pickle/`cleanup`, pipeline with `OrdinalEncoder` + `GridSearchCV` |
+| `python/tests/test_behaviour.py` | Early stopping (termination, message, ignored for MO), `verbose` levels, parameter validation, NotFitted, rule views, JSON edge cases, `history_` (consistency with the fitted state, independently recomputed coverage, MO, pickle/JSON), callback (stop, exceptions, clone), logging/warnings |
+
+Line coverage (gcovr, all three C++ suites): 95 %; Python package (coverage.py): 97 %.
+Uncovered code consists mainly of `class_name()`/`write_params()` of individual
+components (exercised by the Python tests) and defensive branches.
+
+## Usage as a library
+
+Inputs should be **min-max scaled to [-1, 1]** and the target **standardized**
+(as recommended for the Python version); SupRB does not scale data itself.
+
+```cpp
+#include "suprb/suprb.hpp"
+using namespace suprb;
+
+Matrix X = Matrix::from_rows(rows);   // std::vector<std::vector<double>>
+Vector y = targets;                   // std::vector<double>
+
+SupRB model;
+model.rule_discovery       = std::make_shared<rd::ES1xLambda>(1000, 20, '&', 146);
+model.solution_composition = std::make_shared<sc::GeneticAlgorithm>();
+// Multi-objective variant:
+// model.solution_composition = std::make_shared<sc::StrengthParetoEvolutionaryAlgorithm2>();
+// Novelty search:
+// model.rule_discovery = std::make_shared<rd::NoveltySearch>();
+model.n_iter       = 32;
+model.n_rules      = 4;
+model.random_state = 42;   // unset: non-deterministic seed
+model.n_jobs       = -1;   // RD threads; <= 0: all hardware threads
+model.verbose      = 1;    // 2: per iteration, 4: individual steps
+model.on_iteration = [&model](const SupRB& m, size_t it) {
+    const IterationRecord& r = m.history().back();   // metrics of this iteration
+    if (r.coverage > 0.99) model.request_stop();     // stop after this iteration
+};
+
+model.fit(X, y);
+Vector pred = model.predict(X);
+
+const Solution& best = model.elitist();   // selected rules, error, complexity
+json::dump(model, "model.json");          // Python-compatible JSON
+```
+
+As in Python, `fit()` does not abort on an exception in RD/SC: the error is
+reported on stderr, `is_error()` becomes `true` and `predict()` returns zeros.
+With `model.rethrow_errors = true` the exception is propagated instead.
+
+Early stopping (`early_stopping_patience`, `early_stopping_delta`) is available at
+model level for single-objective SC and in SPEA2 as a parameter of the optimizer.
+
+### Categorical features
+
+Categorical columns contain integer codes `0..k-1` (e.g. from
+`OrdinalEncoder`). Instead of an interval, a rule holds a **set of admitted
+categories** for each such column (GABIL-style internal disjunction, De Jong et
+al. 1993); numerical columns are still matched via intervals
+(`matching_type = suprb_cpp.rule.matching.MixedBound`). The local ridge model
+uses the numerical columns plus a one-hot encoding of the categories admitted by
+the rule.
+
+```cpp
+model.categorical_features      = {1, 4};   // column indices
+model.categorical_cardinalities = {12, 3};  // optional; empty: largest training code + 1
+model.unknown_category = UnknownCategory::DontCare;   // or NoMatch
+model.categorical_mutation = std::make_shared<rd::CategoryBitFlip>(1.0);  // optional
+```
+
+- **Mutation**: `rd::CategoryBitFlip(rate)` flips each category bit with
+  probability `min(1, rate / k)`; the set can grow and shrink.
+  `rd::CategoryIncrease(rate)` only adds categories. If not specified,
+  `CategoryIncrease` is used for `HalfnormIncrease`/`UniformIncrease` and
+  `CategoryBitFlip` otherwise. A set never becomes empty. Crossover exchanges
+  whole category sets.
+- **Initialization**: A new rule initially admits only the category of its
+  origin.
+- **Volume**: numerical volume × fraction |set| / k per categorical column.
+- **Unknown categories** (in `predict`: codes outside `0..k-1`, non-integer
+  or NaN): `DontCare` lets only rules match that admit *all* categories of that
+  column; `NoMatch` lets no rule match (prediction 0).
+  During training, unknown codes are an error.
+- **JSON**: Models contain `feature_schema`, the category sets and
+  `category_coef_`. The Python reference `suprb` **cannot** load such models;
+  purely numerical models remain byte-identical to the previous format.
+
+On a synthetic dataset with 12 categories, SupRB always found 2 rules across
+8 seeds (test MSE 0.00052); with ordinal codes as a numerical feature it found
+12–14 rules (MSE 0.00053–0.0045).
+
+### Diagnostics and logging
+
+`fit()` records one `IterationRecord` per iteration (`model.history()`).
+This costs one pass over the elitist's match bitsets, but no additional
+prediction:
+
+| Field | Meaning |
+|---|---|
+| `error`, `fitness`, `complexity` | Elitist after SC (`fitness` is NaN for multi-objective SC; use `objectives` instead) |
+| `training_score` | R² = 1 − error / Var(y), identical to `score(X, y)` |
+| `coverage` | Fraction of training samples covered by at least one rule of the elitist; uncovered samples are predicted as 0 |
+| `mean_experience`, `mean_volume` | Mean over the elitist's rules; volume relative to the input space |
+| `pool_size`, `rules_requested`, `rules_accepted` | Pool size and how many new rules passed acceptance |
+| `rd_seconds`, `sc_seconds` | Runtime of RD and SC |
+| `early_stopping_counter` | Value of the counter that decides on termination |
+| `hypervolume`, `pareto_front_size` | Multi-objective SC only |
+
+In addition there are `stop_reason()` (`completed`, `early_stopping`, `callback`,
+`error`), `initial_rules_accepted()` and `messages()`: events with level
+Info/Warning/Error, i.e. early stop, stop on request, empty pool and errors.
+Warnings and errors are additionally written to stderr; set
+`print_warnings = false` to disable this. `request_stop()` ends training after the
+current iteration.
+
+### Loading a model and predicting
+
+```cpp
+#include "suprb/json.hpp"
+auto m = suprb::json::load("model.json");   // written by C++ or Python
+suprb::Vector p = m.predict(X);
+```
+
+`LoadedModel` is a lightweight predictor (elitist rules, input space,
+mixing parameters, configuration). It cannot be trained further.
+
+## Python bindings (scikit-learn compatible)
+
+The package `suprb_cpp` is a drop-in replacement for `suprb.SupRB` with a C++ backend:
+same parameters, defaults and module paths (`suprb.X.Y` → `suprb_cpp.X.Y`).
+
+### Installation
+
+```sh
+pip install .              # builds the extension suprb_cpp._core (pybind11, requires a C++17 compiler)
+pip install -e .           # development mode
+pip install ".[test]"     # additionally installs pytest
+```
+
+Alternatively without pip via CMake (the module is placed in `python/suprb_cpp/`):
+
+```sh
+cmake -S . -B build -DSUPRB_BUILD_PYTHON=ON -Dpybind11_DIR=$(python -m pybind11 --cmakedir)
+cmake --build build -j
+PYTHONPATH=python python -m pytest python/tests
+```
+
+### Usage
+
+```python
+from suprb_cpp import SupRB
+from suprb_cpp.optimizer.rule.es import ES1xLambda
+from suprb_cpp.optimizer.rule.ns import NoveltySearch
+from suprb_cpp.optimizer.rule.ns.novelty_search_type import MinimalCriteria
+from suprb_cpp.optimizer.solution.ga import GeneticAlgorithm
+from suprb_cpp.optimizer.solution.spea2 import StrengthParetoEvolutionaryAlgorithm2
+
+model = SupRB(
+    rule_discovery=ES1xLambda(n_iter=1000, lmbda=20, operator="&", delay=146),
+    solution_composition=GeneticAlgorithm(),
+    n_iter=32, n_jobs=-1, random_state=42,
+)
+model.fit(X, y)          # releases the GIL during training; Ctrl+C aborts
+model.predict(X)
+model.score(X, y)        # R²
+
+model.elitist_           # Solution(genome, error, fitness, complexity)
+model.pool_              # list of Rule(bounds, coef, intercept, error, fitness, ...)
+model.pareto_front_      # SPEA2 only, otherwise None
+```
+
+- **sklearn**: `get_params`/`set_params` with nested parameters
+  (`rule_discovery__n_iter`), `clone`, `Pipeline`, `GridSearchCV`,
+  `cross_val_score`, pickle.
+- **Original objects**: Components from the Python package `suprb` are accepted
+  as well (`SupRB(rule_discovery=suprb.optimizer.rule.es.ES1xLambda(...))`).
+- **Strict validation**: Unknown classes and parameters as well as unsupported
+  values (e.g. `logger`, `RandomState` objects, custom filter/mixing subclasses,
+  ridge with `positive=True`) raise `ValueError` instead of being silently
+  ignored.
+- **Output**: `verbose` messages go to `sys.stdout` (visible in Jupyter).
+- **Diagnostics**: `history_` is a dict of NumPy arrays with the fields from
+  [Diagnostics and logging](#diagnostics-and-logging); `pandas.DataFrame(m.history_)`
+  works directly. In addition there are `stop_reason_` and `initial_rules_accepted_`.
+  `history_` survives pickling; JSON models have an empty history.
+- **Callback**: `SupRB(callback=f)`: `f(record)` is called after every iteration with
+  the history entry as a dict. If `f` returns `True`, training stops. Exceptions
+  raised by `f` are propagated and not turned into a warning.
+  ```python
+  import mlflow
+  def log(r):
+      mlflow.log_metrics({k: float(r[k]) for k in ("error", "coverage", "pool_size")}, step=r["iteration"])
+  SupRB(callback=log).fit(X, y)
+  ```
+- **logging/warnings**: Logger `"suprb_cpp"`: INFO for early stop and stop by
+  callback, DEBUG for a summary of the fit. An empty pool emits a
+  `suprb_cpp.PopulationEmptyWarning`. `logger=` (logger objects from `suprb`) is
+  still rejected; `history_` and `callback` replace it.
+- **JSON**: `suprb_cpp.json.dump(model, "m.json")` / `suprb_cpp.json.load("m.json")`
+  in the same format as `suprb.json`. Loaded models can only predict.
+- **Categorical features** (see [above](#categorical-features)):
+  ```python
+  from sklearn.compose import ColumnTransformer
+  from sklearn.pipeline import make_pipeline
+  from sklearn.preprocessing import OrdinalEncoder
+  from suprb_cpp.optimizer.rule.mutation import CategoryIncrease
+
+  pre = ColumnTransformer(
+      [("cat", OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=float("nan")), ["color"])],
+      remainder="passthrough")          # categorical column ends up first (index 0)
+  pipe = make_pipeline(pre, SupRB(categorical_features=[0], unknown_category="dontcare"))
+  ```
+  `categorical_features` accepts indices, a boolean mask or, for DataFrames,
+  column names. Further parameters: `categorical_cardinalities`,
+  `unknown_category` (`"dontcare"`/`"nomatch"`) and `categorical_mutation`
+  (`CategoryBitFlip(rate)` or `CategoryIncrease(rate)`). In `predict`, NaN is
+  allowed in categorical columns as an unknown category, but not in numerical ones.
+  After fitting, `categorical_features_` and `categorical_cardinalities_` are
+  available; each `Rule` additionally has `categories` (admitted codes) and
+  `category_coef` (one-hot coefficients), and `Rule.matches`/`Rule.predict`
+  take both into account. Invalid specifications (index out of range, duplicates,
+  non-integer or too large codes, more than 65,536 categories,
+  `matching_type=OrderedBound()`) raise `ValueError` before training.
+
+## Example programs
+
+```sh
+# Training: CSV without header, last column = target
+build/suprb_example train.csv model.json [X_test.csv pred.csv] [--spea2] [--ns] [--seed N] [--iter N]
+
+# Prediction with a saved model (C++ or Python)
+build/suprb_predict model.json X.csv pred.csv
+```
+
+By default, `suprb_example` uses ES (1000 steps, λ = 20, `'&'`, delay 146)
+and GA; `--spea2` and `--ns` select the alternatives.
+
+## Compatibility with Python
+
+- **JSON format**: `json::dump` produces output byte-identical to
+  `suprb.json.dump()` (same key order, separators, float representation,
+  class names `class:suprb....`, including `matching_type__bounds`). As in Python,
+  only the elitist's rules are stored.
+- **Verified in both directions**: Models trained in C++ load in Python and
+  vice versa. Predictions agree up to floating-point rounding
+  (max. deviation 6.7e-16 C++→Python, 8.9e-16 Python→C++). The fixture is located in
+  `tests/data/` (`python_model.json`, `python_X.csv`, `python_pred.csv`).
+- **Known bug in the Python loader**: `suprb.json.load()` (1.0.15) fails while
+  reconstructing the estimator with
+  `NPoint.__init__() got an unexpected keyword argument 'crossover_rate'`,
+  even for files written by Python itself. The cause is the Python
+  configuration, not the C++ format.
+
+## Differences from the Python implementation
+
+- **Random numbers**: A custom, platform-independent generator (`random.hpp`)
+  replaces NumPy. The same seed yields reproducible runs in C++, but **not**
+  the same number sequences as in Python. Results are therefore comparable
+  statistically, not bit for bit.
+- **Cross-platform reproducibility**: The same seed gives a bit-identical model
+  on Linux/GCC, Windows/MSVC and macOS/Clang. To achieve this, the code uses no
+  `std::` distributions, and integer sampling does not depend on `__int128`.
+  `exp`, `log`, `log1p` and `lgamma` come from `portable_math.hpp`, which is
+  built only from IEEE basic operations, instead of the C runtime. All build
+  files disable FMA contraction (`-ffp-contract=off` / `/fp:precise`). If you
+  build with your own flags, keep that setting. `test_suprb` checks golden
+  fingerprints of the RNG streams and of four fitted models.
+- **Deliberately retained semantics**: The behaviour of the Python version was kept
+  even where it deviates from the paper: an odd last parent is mutated without
+  crossover, the GA elitist archive grows, and the SPEA2 density is cast to int
+  (`trunc(σ_k)`). `EnvironmentalArchive::paper_density = true` switches to the
+  paper formula `1 / (σ_k + 2)`. Selection, crossover, mutation, archive and
+  early stopping also follow Python.
+- **Local models**: Ridge regression is implemented directly (normal equations with
+  Cholesky, centred data, unpenalized intercept, equivalent to sklearn `Ridge(alpha)`),
+  without depending on sklearn.
+- **Parallelization**: `n_jobs` parallelizes RD via `std::thread`, without joblib.
+  Per-rule seeds are drawn in advance, so the result does not depend on the number of threads.
+- **sklearn API only in Python**: The C++ class has `fit`/`predict` and
+  `get_config()`; `get_params`/`set_params` and pipeline integration are provided
+  by the Python package `suprb_cpp`.
+- **Optimizers not ported**: Of the Python optimizers, RS, ABC, ACO,
+  GWO, NSGA-II/III, PSO, SAGA and TS are missing. Using them from Python raises `ValueError`.
+
+## Reference run
+
+16 iterations, ES 1000 steps, GA with default values, seed 42, same dataset:
+
+| | R² | Rules | Runtime |
+|---|---|---|---|
+| Python 1.0.15 | 0.8837 | 27 | 164.9 s |
+| C++ | 0.8806 | 24 | 2.8 s |
+
+The Python version ran concurrently on the same 2-core machine, so the
+runtimes are only a rough indication. With seed 1, C++ reaches
+R² 0.8944 with 19 rules.
+
+## Tested
+
+- g++ 13.3 with Make and CMake/ctest, no warnings with `-Wall -Wextra -Wpedantic`
+- AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer without findings
+- Line coverage C++ (`make coverage`, gcovr) 95 %, Python package 97 %
+- Python 3.12, scikit-learn 1.9.1, pybind11 3.1.0: `pip install .`, `python/tests`
+  79 passed, 1 skipped (the known bug in the Python loader; without
+  `suprb` installed, both interop tests are skipped),
+  `sklearn.utils.estimator_checks.check_estimator` 48 passed, 2 skipped
+  (non-determinism tag, Array API)
+
+**Not tested**: clang/libc++ and MSVC, including the portable
+fallback path in `random.hpp` that works without `__int128`.
+
+## Project structure
+
+```
+include/suprb/   public headers (suprb.hpp includes everything;
+                 bits.hpp: popcount for category masks, ridge.hpp: local model)
+src/             implementation (RD, ES, NS, SC, GA, SPEA2, JSON, matrix,
+                 ridge.cpp: ridge solver, parallel.hpp: internal thread pool)
+examples/        suprb_example (training), suprb_predict (prediction)
+tests/           test_suprb.cpp, test_components.cpp, test_categorical.cpp + Python interop fixture in tests/data/
+python/src/      pybind11 bindings (bindings.cpp → suprb_cpp._core)
+python/suprb_cpp/  sklearn interface, components, JSON
+python/tests/    pytest suite
+pyproject.toml, setup.py   pip build
+```
+
+## References
+
+- M. Heider, H. Stegherr, J. Wurth, R. Sraj, J. Hähner: *Separating Rule Discovery
+  and Global Solution Composition in a Learning Classifier System*. 2023.
+- M. Heider: Dissertation, University of Augsburg, 2025.
+- Python reference: <https://github.com/heidmic/suprb>

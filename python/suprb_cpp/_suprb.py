@@ -1,0 +1,562 @@
+"""The sklearn estimator ``suprb_cpp.SupRB``."""
+
+from __future__ import annotations
+
+import logging
+import numbers
+import traceback
+import warnings
+from dataclasses import dataclass
+
+import numpy as np
+from sklearn.base import BaseEstimator, RegressorMixin
+from sklearn.utils.validation import check_is_fitted, validate_data
+
+from . import _core
+
+__all__ = ["SupRB", "Rule", "Solution", "PopulationEmptyWarning", "to_spec"]
+
+logger = logging.getLogger("suprb_cpp")
+
+
+class PopulationEmptyWarning(RuntimeWarning):
+    """The rule pool is still empty after rule discovery (as ``suprb``'s warning)."""
+
+
+# ============================================================================ fitted-state views
+@dataclass(frozen=True)
+class Rule:
+    """A fitted rule: interval condition ``bounds`` (n_features, 2) and a local Ridge model.
+
+    With categorical features, ``categories[p]`` holds the admitted category codes of
+    column ``categorical_features[p]`` (its ``bounds`` row is then ignored), and the
+    local model adds ``category_coef[p][code]`` (one-hot coefficients) to the linear
+    part over the numeric columns (``coef`` is 0 for categorical columns).
+    """
+
+    bounds: np.ndarray
+    coef: np.ndarray
+    intercept: float
+    error: float
+    fitness: float
+    experience: float
+    is_fitted: bool
+    categorical_features: tuple = ()
+    categories: tuple = ()
+    category_coef: tuple = ()
+    cardinalities: tuple = ()
+    unknown_category: str = "dontcare"
+
+    def _numeric(self, n_features: int) -> np.ndarray:
+        num = np.ones(n_features, dtype=bool)
+        num[list(self.categorical_features)] = False
+        return num
+
+    @staticmethod
+    def _known(v: np.ndarray, k: int) -> np.ndarray:
+        with np.errstate(invalid="ignore"):
+            return (v >= 0) & (v < k) & (v == np.floor(v))
+
+    def matches(self, X: np.ndarray) -> np.ndarray:
+        X = np.asarray(X, dtype=float)
+        num = self._numeric(X.shape[1])
+        m = np.all((self.bounds[num, 0] <= X[:, num]) & (X[:, num] <= self.bounds[num, 1]), axis=1)
+        for j, cats, k in zip(self.categorical_features, self.categories, self.cardinalities):
+            v = X[:, j]
+            known = self._known(v, k)
+            ok = known & np.isin(v, cats)
+            if self.unknown_category == "dontcare" and len(cats) == k:
+                ok |= ~known
+            m &= ok
+        return m
+
+    def predict(self, X: np.ndarray) -> np.ndarray:
+        X = np.asarray(X, dtype=float)
+        if not self.categorical_features:
+            return X @ self.coef + self.intercept
+        num = self._numeric(X.shape[1])
+        p = X[:, num] @ self.coef[num] + self.intercept
+        for j, coef, k in zip(self.categorical_features, self.category_coef, self.cardinalities):
+            v = X[:, j]
+            known = self._known(v, k)
+            p[known] += coef[v[known].astype(np.int64)]
+        return p
+
+
+@dataclass(frozen=True)
+class Solution:
+    """A solution (subset of the pool). ``fitness`` is a vector for multi-objective SC."""
+
+    genome: np.ndarray
+    error: float
+    fitness: float | np.ndarray
+    complexity: int
+
+
+# ============================================================================ spec conversion
+_PRIMITIVES = (str, bool, int, float, type(None))
+
+
+def _full_name(obj) -> str:
+    cls = type(obj)
+    return getattr(cls, "_suprb_name", "") or f"{cls.__module__}.{cls.__qualname__}"
+
+
+def to_spec(value):
+    """Convert a (nested) component into the spec understood by the C++ factory.
+
+    Accepts SupRB C++ parameter objects, the corresponding objects of the Python
+    reference package ``suprb`` and ``sklearn.linear_model.Ridge``.
+    """
+    if isinstance(value, BaseEstimator):
+        spec = {"__class__": _full_name(value)}
+        for key, v in value.get_params(deep=False).items():
+            spec[key] = to_spec(v)
+        return spec
+    if isinstance(value, (np.bool_,)):
+        return bool(value)
+    if isinstance(value, numbers.Integral) and not isinstance(value, bool):
+        return int(value)
+    if isinstance(value, numbers.Real) and not isinstance(value, bool):
+        return float(value)
+    if isinstance(value, _PRIMITIVES) or isinstance(value, np.ndarray):
+        return value
+    if isinstance(value, (list, tuple)):
+        return np.asarray(value, dtype=float)
+    if type(value).__module__.startswith("suprb."):
+        # Plain (non-BaseEstimator) helper objects of the reference, e.g. FilterSubpopulation.
+        return {"__class__": _full_name(value)}
+    raise TypeError(f"cannot pass a parameter of type {type(value).__name__} to SupRB C++")
+
+
+def _seed(random_state):
+    if random_state is None:
+        return None
+    if isinstance(random_state, numbers.Integral) and not isinstance(random_state, bool):
+        if random_state < 0:
+            raise ValueError(f"random_state must be a non-negative int, got {random_state}")
+        return int(random_state)
+    raise ValueError(
+        "random_state must be None or a non-negative int (SupRB C++ uses its own generator, "
+        f"a numpy RandomState/Generator cannot be passed), got {type(random_state).__name__}"
+    )
+
+
+def _check_int(name, value, minimum):
+    if not isinstance(value, numbers.Integral) or isinstance(value, bool) or value < minimum:
+        raise ValueError(f"{name} must be an int >= {minimum}, got {value!r}")
+    return int(value)
+
+
+_UNKNOWN_CATEGORY = ("dontcare", "nomatch")
+# Every rule stores a bitset and k one-hot coefficients per categorical feature.
+_MAX_CATEGORIES = 2**16
+
+# Columns of SupRB.history_ (in this order); the rest are float64.
+_HISTORY_KEYS = (
+    "iteration", "error", "fitness", "complexity", "training_score", "coverage", "mean_experience",
+    "mean_volume", "pool_size", "rules_requested", "rules_accepted", "rd_seconds", "sc_seconds",
+    "early_stopping_counter", "hypervolume", "pareto_front_size",
+)
+_HISTORY_INT_KEYS = frozenset(
+    {"iteration", "complexity", "pool_size", "rules_requested", "rules_accepted", "early_stopping_counter",
+     "pareto_front_size"}
+)
+
+
+# ============================================================================ estimator
+class SupRB(RegressorMixin, BaseEstimator):
+    """SupRB — the supervised rule-based learning system, C++ backend.
+
+    Drop-in replacement for ``suprb.SupRB`` (same parameters and defaults).
+    Components are configured with the classes in ``suprb_cpp.optimizer`` /
+    ``suprb_cpp.rule`` / ``suprb_cpp.solution`` (or the identical classes of the
+    Python package ``suprb``).
+
+    Parameters
+    ----------
+    rule_discovery : ES1xLambda or NoveltySearch, default=None (ES1xLambda())
+    solution_composition : GeneticAlgorithm or StrengthParetoEvolutionaryAlgorithm2,
+        default=None (GeneticAlgorithm())
+    matching_type : OrderedBound or MixedBound, default=None
+        ``None``: ``OrderedBound`` for purely numeric data, ``MixedBound`` with
+        ``categorical_features``.
+    n_iter : int, default=32
+        Number of alternating RD/SC iterations.
+    n_initial_rules : int, default=0
+    n_rules : int, default=4
+        Rules discovered per iteration.
+    random_state : int, default=None
+    verbose : int, default=1
+        Console output: 1 final summary, 2 one line per iteration, 4 steps.
+    logger : None
+        Only ``None`` is supported; kept for signature compatibility. Use
+        ``history_`` (always recorded) or ``callback`` instead.
+    n_jobs : int, default=1
+        Threads used for rule discovery; ``<= 0``: all hardware threads.
+    early_stopping_patience : int, default=-1
+    early_stopping_delta : float, default=0
+    callback : callable, default=None
+        ``callback(record) -> bool | None``, called after every iteration with
+        that iteration's ``history_`` record (dict). Returning ``True`` stops
+        training (``stop_reason_ == "callback"``); exceptions propagate.
+        Use it for MLflow/TensorBoard logging, time limits or progress bars.
+    categorical_features : array-like of int, bool or str, default=None
+        Categorical columns (C++ extension): indices, a boolean mask of length
+        ``n_features`` or feature names (if ``X`` is a DataFrame). Such a column
+        must hold integer codes ``0..k-1`` (e.g. from ``OrdinalEncoder``); rules
+        match it by a *set* of admitted categories instead of an interval, and the
+        local Ridge model uses a one-hot encoding of the admitted categories.
+    categorical_cardinalities : array-like of int, default=None
+        Number of categories ``k`` per entry of ``categorical_features``;
+        ``None``: largest training code + 1. Set it if some categories may be
+        missing from the training data.
+    unknown_category : {"dontcare", "nomatch"}, default="dontcare"
+        Treatment of codes not in ``0..k-1`` (including NaN) in ``predict``:
+        ``"dontcare"`` — only rules admitting *every* category of that feature
+        match; ``"nomatch"`` — no rule matches (prediction 0, like uncovered
+        numeric inputs). Unknown codes are an error in ``fit``.
+    categorical_mutation : CategoryBitFlip or CategoryIncrease, default=None
+        Mutation of the category sets in rule discovery. ``None``:
+        ``CategoryIncrease`` for ``HalfnormIncrease``/``UniformIncrease``, else
+        ``CategoryBitFlip``.
+
+    Attributes
+    ----------
+    pool_ : list of Rule
+    elitist_ : Solution
+    pareto_front_ : list of Solution or None (SPEA2 only)
+    input_space_ : ndarray of shape (n_features, 2)
+    step_ : int
+    is_error_ : bool
+    n_features_in_ : int
+    history_ : dict of str -> ndarray
+        Per-iteration diagnostics (``pandas.DataFrame(history_)`` works):
+        ``iteration, error, fitness, complexity, training_score, coverage,
+        mean_experience, mean_volume, pool_size, rules_requested, rules_accepted,
+        rd_seconds, sc_seconds, early_stopping_counter, hypervolume,
+        pareto_front_size`` and, for multi-objective SC, ``objectives``
+        (n_iterations, n_objectives). ``coverage`` is the share of training
+        samples matched by at least one rule of the elitist (unmatched samples
+        are predicted as 0). Kept by pickling, empty for JSON-loaded models.
+    stop_reason_ : str
+        ``"completed"``, ``"early_stopping"``, ``"callback"`` or ``"error"``.
+    initial_rules_accepted_ : int
+    categorical_features_ : ndarray of int
+        Indices of the categorical columns (empty for purely numeric data).
+    categorical_cardinalities_ : ndarray of int
+        Number of categories per entry of ``categorical_features_``.
+
+    Events are also reported on the ``logging`` logger ``"suprb_cpp"`` (INFO:
+    early stop / stop by callback, DEBUG: fit summary) and as
+    ``PopulationEmptyWarning``.
+    """
+
+    def __init__(
+        self,
+        rule_discovery=None,
+        solution_composition=None,
+        matching_type=None,
+        n_iter: int = 32,
+        n_initial_rules: int = 0,
+        n_rules: int = 4,
+        random_state: int = None,
+        verbose: int = 1,
+        logger=None,
+        n_jobs: int = 1,
+        early_stopping_patience: int = -1,
+        early_stopping_delta: float = 0,
+        callback=None,
+        categorical_features=None,
+        categorical_cardinalities=None,
+        unknown_category: str = "dontcare",
+        categorical_mutation=None,
+    ):
+        self.rule_discovery = rule_discovery
+        self.solution_composition = solution_composition
+        self.matching_type = matching_type
+        self.n_iter = n_iter
+        self.n_initial_rules = n_initial_rules
+        self.n_rules = n_rules
+        self.random_state = random_state
+        self.verbose = verbose
+        self.logger = logger
+        self.n_jobs = n_jobs
+        self.early_stopping_patience = early_stopping_patience
+        self.early_stopping_delta = early_stopping_delta
+        self.callback = callback
+        self.categorical_features = categorical_features
+        self.categorical_cardinalities = categorical_cardinalities
+        self.unknown_category = unknown_category
+        self.categorical_mutation = categorical_mutation
+
+    # ------------------------------------------------------------------ sklearn tags
+    def __sklearn_tags__(self):
+        tags = super().__sklearn_tags__()
+        tags.non_deterministic = True
+        tags.regressor_tags.poor_score = True
+        return tags
+
+    # ------------------------------------------------------------------ categorical features
+    def _categorical_indices(self, n_features: int) -> list[int]:
+        """Resolve ``categorical_features`` (indices, boolean mask or column names) to indices."""
+        cf = self.categorical_features
+        if cf is None:
+            return []
+        if isinstance(cf, (str, numbers.Integral)):
+            cf = [cf]
+        arr = np.asarray(cf)
+        if arr.ndim != 1:
+            raise ValueError("categorical_features must be 1-dimensional")
+        if arr.size == 0:
+            return []
+        if arr.dtype == bool:
+            if arr.shape[0] != n_features:
+                raise ValueError(
+                    f"categorical_features as boolean mask must have length n_features={n_features}, "
+                    f"got {arr.shape[0]}"
+                )
+            return [int(j) for j in np.flatnonzero(arr)]
+        if arr.dtype.kind in "US" or (arr.dtype == object and all(isinstance(v, str) for v in arr)):
+            names = getattr(self, "feature_names_in_", None)
+            if names is None:
+                raise ValueError("categorical_features given by name requires X with feature names (a DataFrame)")
+            lookup = {str(n): i for i, n in enumerate(names)}
+            missing = [str(v) for v in arr if str(v) not in lookup]
+            if missing:
+                raise ValueError(f"categorical_features: unknown feature names {missing}")
+            idx = [lookup[str(v)] for v in arr]
+        else:
+            idx = []
+            for v in arr.tolist():
+                if not isinstance(v, numbers.Integral) or isinstance(v, bool):
+                    raise ValueError(f"categorical_features must contain ints, bools or str, got {v!r}")
+                if not 0 <= v < n_features:
+                    raise ValueError(f"categorical feature index {v} out of range [0, {n_features})")
+                idx.append(int(v))
+        if len(set(idx)) != len(idx):
+            raise ValueError("categorical_features contains duplicates")
+        return idx
+
+    def _categorical_config(self, X: np.ndarray) -> tuple[list[int], list[int]]:
+        """Validate the categorical parameters against the training data."""
+        if self.unknown_category not in _UNKNOWN_CATEGORY:
+            raise ValueError(f"unknown_category must be one of {_UNKNOWN_CATEGORY}, got {self.unknown_category!r}")
+        idx = self._categorical_indices(X.shape[1])
+        card = self.categorical_cardinalities
+        card = [] if card is None else list(np.atleast_1d(np.asarray(card)).tolist())
+        if card and not idx:
+            raise ValueError("categorical_cardinalities given without categorical_features")
+        if card and len(card) != len(idx):
+            raise ValueError(
+                f"categorical_cardinalities must have one entry per categorical feature ({len(idx)}), got {len(card)}"
+            )
+        card = [_check_int("categorical_cardinalities", k, 1) for k in card]
+        for p, j in enumerate(idx):
+            v = X[:, j]
+            if np.any(v < 0) or np.any(v != np.floor(v)):
+                raise ValueError(f"categorical feature {j} must contain non-negative integer codes")
+            if card and v.size and v.max() >= card[p]:
+                raise ValueError(
+                    f"categorical feature {j} has code {int(v.max())} but only {card[p]} categories"
+                )
+            k = card[p] if card else int(v.max()) + 1
+            if k > _MAX_CATEGORIES:
+                raise ValueError(
+                    f"categorical feature {j} has {k} categories (at most {_MAX_CATEGORIES} are supported; "
+                    "group rare categories or treat the feature as numeric)"
+                )
+        return idx, card
+
+    @property
+    def categorical_features_(self) -> np.ndarray:
+        check_is_fitted(self, "model_")
+        s = self.model_.schema()
+        return np.asarray([] if s is None else s["categorical_features"], dtype=np.int64)
+
+    @property
+    def categorical_cardinalities_(self) -> np.ndarray:
+        check_is_fitted(self, "model_")
+        s = self.model_.schema()
+        return np.asarray([] if s is None else s["cardinalities"], dtype=np.int64)
+
+    # ------------------------------------------------------------------ fit / predict
+    def _make_model(self, categorical=([], [])) -> "_core.Model":
+        if self.logger is not None:
+            raise ValueError(
+                "SupRB C++ does not support suprb loggers; use history_ (recorded on every fit) "
+                "or callback=... for custom per-iteration logging"
+            )
+        if self.callback is not None and not callable(self.callback):
+            raise ValueError(f"callback must be callable or None, got {type(self.callback).__name__}")
+        return _core.Model(
+            rule_discovery=to_spec(self.rule_discovery),
+            solution_composition=to_spec(self.solution_composition),
+            matching_type=to_spec(self.matching_type),
+            n_iter=_check_int("n_iter", self.n_iter, 0),
+            n_initial_rules=_check_int("n_initial_rules", self.n_initial_rules, 0),
+            n_rules=_check_int("n_rules", self.n_rules, 0),
+            random_state=_seed(self.random_state),
+            verbose=_check_int("verbose", self.verbose, -(2**31)),
+            n_jobs=_check_int("n_jobs", self.n_jobs, -(2**31)),
+            early_stopping_patience=_check_int("early_stopping_patience", self.early_stopping_patience, -(2**31)),
+            early_stopping_delta=float(self.early_stopping_delta),
+            categorical_features=categorical[0],
+            categorical_cardinalities=categorical[1],
+            unknown_category=self.unknown_category,
+            categorical_mutation=to_spec(self.categorical_mutation),
+        )
+
+    def fit(self, X, y, cleanup: bool = False):
+        """Fit SupRB.
+
+        Parameters
+        ----------
+        X : array-like of shape (n_samples, n_features)
+        y : array-like of shape (n_samples,)
+        cleanup : bool, default=False
+            Keep only the elitist's rules afterwards (as ``suprb.SupRB.fit``);
+            the model can then only predict.
+        """
+        X, y = validate_data(self, X, y, ensure_2d=True, y_numeric=True, dtype=np.float64)
+        if y.ndim == 2 and y.shape[1] == 1:
+            y = y.ravel()
+        if y.ndim != 1:
+            raise ValueError("SupRB C++ supports only single-output regression (y of shape (n_samples,))")
+
+        model = self._make_model(self._categorical_config(X))
+        self.is_error_ = False
+        # Exceptions raised by the user callback must propagate unchanged; any other
+        # error becomes the reference's "bad configuration" warning (graceful exit).
+        callback_error = []
+
+        def callback(record):
+            try:
+                return self.callback(record)
+            except BaseException as e:
+                callback_error.append(e)
+                raise
+
+        try:
+            model.fit(X, y, None if self.callback is None else callback)
+        except (KeyboardInterrupt, MemoryError):
+            raise
+        except Exception as e:  # graceful exit, as in suprb.SupRB._catch_errors
+            if callback_error and e is callback_error[0]:
+                raise
+            warnings.warn(
+                f"An error has occurred. This is likely due to a bad configuration:\n{e}\n"
+                f"Traceback:\n{traceback.format_exc()}"
+            )
+            self.is_error_ = True
+        self.model_ = model
+        self.history_ = self._history_arrays(model.history())
+        self.stop_reason_ = "error" if self.is_error_ else model.stop_reason
+        self.initial_rules_accepted_ = model.initial_rules_accepted
+        self._report(model.messages())
+        if cleanup and not self.is_error_:
+            model.cleanup()
+        self.is_fitted_ = True
+        return self
+
+    @staticmethod
+    def _history_arrays(records) -> dict:
+        """Per-iteration records (list of dicts) -> dict of 1-D arrays, one entry per iteration."""
+        h = {
+            k: np.asarray([r[k] for r in records], dtype=np.int64 if k in _HISTORY_INT_KEYS else np.float64)
+            for k in _HISTORY_KEYS
+        }
+        if records and "objectives" in records[0]:
+            h["objectives"] = np.vstack([r["objectives"] for r in records])
+        return h
+
+    def _report(self, messages):
+        """Forward the C++ fit messages to ``warnings`` / the ``suprb_cpp`` logger."""
+        for level, text in messages:
+            if level == "warning":
+                if "population is empty" in text:
+                    warnings.warn(text[len("warning: "):] if text.startswith("warning: ") else text,
+                                  PopulationEmptyWarning, stacklevel=3)
+                else:
+                    warnings.warn(text, RuntimeWarning, stacklevel=3)
+            elif level == "info":
+                logger.info(text)
+            # errors already became the graceful-exit warning in fit()
+        h = self.history_
+        if len(h["iteration"]):
+            logger.debug(
+                "fit finished (%s) after %d iterations: error=%.6g complexity=%d coverage=%.3f pool=%d "
+                "rd=%.3fs sc=%.3fs",
+                self.stop_reason_, len(h["iteration"]), h["error"][-1], h["complexity"][-1], h["coverage"][-1],
+                h["pool_size"][-1], h["rd_seconds"].sum(), h["sc_seconds"].sum(),
+            )
+
+    def predict(self, X) -> np.ndarray:
+        check_is_fitted(self)
+        cat = self.categorical_features_
+        if cat.size == 0:
+            X = validate_data(self, X, ensure_2d=True, reset=False, dtype=np.float64)
+        else:
+            # NaN in a categorical column is an unknown category (see unknown_category)
+            X = validate_data(self, X, ensure_2d=True, reset=False, dtype=np.float64, ensure_all_finite="allow-nan")
+            num = np.ones(X.shape[1], dtype=bool)
+            num[cat] = False
+            if np.isnan(X[:, num]).any():
+                raise ValueError("Input X contains NaN in a numeric (non-categorical) feature.")
+        if getattr(self, "is_error_", False):
+            return np.zeros(X.shape[0])
+        return self.model_.predict(X)
+
+    # ------------------------------------------------------------------ fitted state
+    def _rule(self, d) -> Rule:
+        if "categories" in d:
+            s = self.model_.schema()
+            d = dict(
+                d,
+                categorical_features=tuple(s["categorical_features"]),
+                cardinalities=tuple(s["cardinalities"]),
+                unknown_category=s["unknown_category"],
+            )
+        return Rule(**d)
+
+    @staticmethod
+    def _solution(d) -> Solution:
+        f = d["fitness"]
+        return Solution(d["genome"], d["error"], np.asarray(f) if isinstance(f, list) else f, d["complexity"])
+
+    @property
+    def pool_(self) -> list[Rule]:
+        check_is_fitted(self, "model_")
+        return [self._rule(d) for d in self.model_.pool()]
+
+    @property
+    def elitist_(self) -> Solution:
+        check_is_fitted(self, "model_")
+        return self._solution(self.model_.elitist())
+
+    @property
+    def pareto_front_(self) -> list[Solution] | None:
+        check_is_fitted(self, "model_")
+        front = self.model_.pareto_front()
+        return None if front is None else [self._solution(d) for d in front]
+
+    @property
+    def input_space_(self) -> np.ndarray:
+        check_is_fitted(self, "model_")
+        return self.model_.input_space()
+
+    @property
+    def step_(self) -> int:
+        check_is_fitted(self, "model_")
+        return self.model_.step
+
+    def to_json(self, indent: int | None = None) -> str:
+        """Model as JSON in the format of ``suprb.json.dump`` (Python can load it)."""
+        check_is_fitted(self, "model_")
+        return self.model_.to_json(-1 if indent is None else indent)
+
+    def _cleanup(self):
+        """Keep only the elitist's rules (``suprb.SupRB._cleanup``)."""
+        check_is_fitted(self, "model_")
+        self.model_.cleanup()
+
