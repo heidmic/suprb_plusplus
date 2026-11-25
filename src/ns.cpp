@@ -1,6 +1,8 @@
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <limits>
+#include <unordered_set>
 
 #include "suprb/ns.hpp"
 
@@ -216,8 +218,57 @@ std::vector<RulePtr> NoveltySearch::optimize(const Matrix& X, const Vector& y, s
         }
     }
 
-    if (best_children.size() > n_rules) best_children.resize(n_rules);
-    return filter_invalid_rules(X, y, best_children);
+    constexpr double eps = 0.0;  // tolerance for similarity; 0 = suppress exact match duplicates.
+    if (n_rules == 0) return {};
+
+    // archive starts with the pool; only its appended suffix contains candidates.
+    Pool offered(archive.begin() + pool->size(), archive.end());
+    if (offered.empty()) offered = best_children;
+
+    std::unordered_set<const Rule*> seen;
+    Pool eligible;
+
+    for (const auto& r : offered) {
+        if (!r || !r->is_fitted || r->experience <= 0 ||
+            !seen.insert(r.get()).second) {
+            continue;
+        }
+
+        if (!(*acceptance)(*r, X, y)) {
+            continue;
+        }
+        eligible.push_back(r);
+    }
+
+    // std::max_element returns the first maximum: fitness, then archive order
+    std::stable_sort(eligible.begin(), eligible.end(),
+        [](const RulePtr& a, const RulePtr& b) {
+            return a->fitness > b->fitness;
+        });
+
+    std::vector<double> nearest(
+        eligible.size(), std::numeric_limits<double>::infinity());
+
+    for (size_t i = 0; i < eligible.size(); ++i) {
+        for (const auto& p : *pool) {
+            nearest[i] = std::min(nearest[i], eligible[i]->hamming(*p));
+        }
+    }
+
+    Pool chosen;
+    const size_t limit = std::min(n_rules, eligible.size());
+    for (size_t slot = 0; slot < limit; ++slot) {
+        const auto it = std::max_element(nearest.begin(), nearest.end());
+        if (*it <= eps) break;
+
+        const size_t j = static_cast<size_t>(it - nearest.begin());
+
+        chosen.push_back(eligible[j]);
+        for (size_t i = 0; i < eligible.size(); ++i) {
+            nearest[i] = std::min(nearest[i], eligible[i]->hamming(*eligible[j]));
+        }
+    }
+    return chosen;
 }
 
 void NoveltySearch::write_params(Config& cfg, const std::string& prefix) const {

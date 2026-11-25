@@ -30,7 +30,7 @@ Dependencies: none apart from the C++17 standard library and threads.
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-ctest --test-dir build --output-on-failure
+ctest --test-dir build --output-on-failure # hint: you might need ctest --test-dir build -C Release --output-on-failure
 ```
 
 Options: `-DSUPRB_BUILD_TESTS=OFF`, `-DSUPRB_BUILD_EXAMPLES=OFF`,
