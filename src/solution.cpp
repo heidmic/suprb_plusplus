@@ -8,13 +8,22 @@
 namespace suprb {
 
 // ---------------------------------------------------------------- mixing
+namespace {
+bool is_constant(const Rule& r) {
+    for (double c : r.model.coef)
+        if (c != 0.0) return false;
+    for (const auto& v : r.category_coef)
+        for (double c : v)
+            if (c != 0.0) return false;
+    return true;
+}
+}  // namespace
+
 Vector ErrorExperienceHeuristic::operator()(const Matrix& X, const std::vector<const Rule*>& subpopulation,
                                             bool cache, const MixingOptions& options) const {
     std::vector<uint8_t>* matched = options.matched;
     const size_t n = X.rows;
     Vector pred(n, 0.0);
-    if (matched) matched->assign(n, 0);
-    if (subpopulation.empty()) return pred;
     Vector tau_sum(n, 0.0);
 
     if (cache) {
@@ -41,10 +50,20 @@ Vector ErrorExperienceHeuristic::operator()(const Matrix& X, const std::vector<c
             }
         }
     }
-    // Rows without a contributing rule keep the default prediction 0.
-    for (size_t i = 0; i < n; ++i) pred[i] /= (tau_sum[i] == 0.0 ? 1.0 : tau_sum[i]);
-    if (matched)
+    if (cache && default_rule && default_rule->n_samples != n)
+        throw std::logic_error("mixing(cache=true): default rule was fitted on different data");
+    // A constant default rule (zero, mean) stays constant for non-finite inputs (0 * NaN would be NaN).
+    const bool constant_default = default_rule && is_constant(*default_rule);
+    for (size_t i = 0; i < n; ++i) {
+        if (tau_sum[i] > 0.0) pred[i] /= tau_sum[i];
+        else if (!default_rule) continue;  // no rule and no default rule -> 0 (Python reference)
+        else if (cache) pred[i] = default_rule->pred[i];
+        else pred[i] = constant_default ? default_rule->model.intercept : default_rule->predict_row(X.row(i));
+    }
+    if (matched) {
+        matched->resize(n);
         for (size_t i = 0; i < n; ++i) (*matched)[i] = tau_sum[i] > 0.0 ? 1 : 0;
+    }
     return pred;
 }
 

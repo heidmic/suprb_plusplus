@@ -59,13 +59,13 @@ to stderr.
 
 | Suite | Contents |
 |---|---|
-| `tests/test_suprb.cpp` | End-to-end ES/NS × GA/SPEA2, reproducibility, `n_jobs` independence, JSON round trip, Python fixture, SC helper functions, early stopping, prediction report |
+| `tests/test_suprb.cpp` | End-to-end ES/NS × GA/SPEA2, reproducibility, `n_jobs` independence, JSON round trip, Python fixture, SC helper functions, early stopping, prediction report, default rule (variants, SC error, JSON) |
 | `tests/test_categorical.cpp` | Categorical features: schema, matching, volume, one-hot ridge against an explicit design matrix, mutation/crossover, reproducibility/`n_jobs`, unknown categories, validation, JSON round trip and error cases, benefit over ordinal codes |
 | `tests/test_components.cpp` | Semantics of every RD operator (mutation, init, origin, selection, acceptance, constraints, crossover), novelty search types/archives/computations, all RD configurations as smoke tests, errors in worker threads, input validation, console output per `verbose` level, ridge fallback for singular systems, JSON parser/formatting/error cases, history/messages/`request_stop` |
 | `python/tests/test_sklearn.py` | sklearn protocol, Pipeline/CV/GridSearch, pickle, threads, KeyboardInterrupt, Python interop |
 | `python/tests/test_categorical.py` | Categorical features via Python: rule views against the model (including unknown codes), specification by index/mask/name, cardinalities, `dontcare`/`nomatch`, NaN handling, parameter validation, both mutation operators and the default, JSON/pickle/`cleanup`, pipeline with `OrdinalEncoder` + `GridSearchCV` |
 | `python/tests/test_behaviour.py` | Early stopping (termination, message, ignored for MO), `verbose` levels, parameter validation, NotFitted, rule views, JSON edge cases, `history_` (consistency with the fitted state, independently recomputed coverage, MO, pickle/JSON), callback (stop, exceptions, clone), logging/warnings |
-| `python/tests/test_prediction.py` | Prediction report: `diagnose` masks against the rules, warning classes and texts, filtering, JSON/pickle, unknown categories |
+| `python/tests/test_prediction.py` | Prediction report: `diagnose` masks against the rules, warning classes and texts, filtering, JSON/pickle, unknown categories; default rule: predictions, SC error, Ridge reference, JSON, training message, validation |
 
 Line coverage (gcovr, all three C++ suites): 95 %; Python package (coverage.py): 97 %.
 Uncovered code consists mainly of `class_name()`/`write_params()` of individual
@@ -125,6 +125,26 @@ With `model.rethrow_errors = true` the exception is propagated instead.
 Early stopping (`early_stopping_patience`, `early_stopping_delta`) is available at
 model level for single-objective SC and in SPEA2 as a parameter of the optimizer.
 
+### Default rule
+
+Samples that no rule of a solution matches are predicted by the **default
+rule** (`model.default_rule`):
+
+| Value | Prediction |
+|---|---|
+| `DefaultRule::Zero` (default) | 0, as in the Python reference (for a standardized target: the training mean) |
+| `DefaultRule::Mean` | Mean of the training target |
+| `DefaultRule::Linear` | Ridge model (alpha of the RD local model) fitted once on all training data |
+
+The default rule is part of every solution and cannot be deselected: SC
+evaluates solutions with it (unmatched training samples enter the error with
+its prediction), but it does not count towards the complexity. Leaving a
+region to the default rule is therefore a regular choice of SC; with `Linear`
+it can replace rules entirely if the data is (locally) linear. If you want a
+linear rule that SC can select or drop, add it to the pool instead.
+`default_rule_model()` returns the fitted rule. After `fit`, an Info message
+reports how many training samples the elitist leaves to the default rule.
+
 ### Categorical features
 
 Categorical columns contain integer codes `0..k-1` (e.g. from
@@ -153,7 +173,7 @@ model.categorical_mutation = std::make_shared<rd::CategoryBitFlip>(1.0);  // opt
 - **Volume**: numerical volume × fraction |set| / k per categorical column.
 - **Unknown categories** (in `predict`: codes outside `0..k-1`, non-integer
   or NaN): `DontCare` lets only rules match that admit *all* categories of that
-  column; `NoMatch` lets no rule match (prediction 0).
+  column; `NoMatch` lets no rule match (the default rule predicts).
   During training, unknown codes are an error.
 - **JSON**: Models contain `feature_schema`, the category sets and
   `category_coef_`. The Python reference `suprb` **cannot** load such models;
@@ -173,7 +193,7 @@ prediction:
 |---|---|
 | `error`, `fitness`, `complexity` | Elitist after SC (`fitness` is NaN for multi-objective SC; use `objectives` instead) |
 | `training_score` | R² = 1 − error / Var(y), identical to `score(X, y)` |
-| `coverage` | Fraction of training samples covered by at least one rule of the elitist; uncovered samples are predicted as 0 |
+| `coverage` | Fraction of training samples covered by at least one rule of the elitist; uncovered samples are predicted by the default rule |
 | `mean_experience`, `mean_volume` | Mean over the elitist's rules; volume relative to the input space |
 | `pool_size`, `rules_requested`, `rules_accepted` | Pool size and how many new rules passed acceptance |
 | `rd_seconds`, `sc_seconds` | Runtime of RD and SC |
@@ -317,6 +337,8 @@ model.pareto_front_      # SPEA2 only, otherwise None
   `out_of_bounds_per_feature`).
 - **JSON**: `suprb_cpp.json.dump(model, "m.json")` / `suprb_cpp.json.load("m.json")`
   in the same format as `suprb.json`. Loaded models can only predict.
+- **Default rule**: `SupRB(default_rule="zero" | "mean" | "linear")`, see
+  [above](#default-rule); the fitted rule is `default_rule_` (a `Rule`).
 - **Categorical features** (see [above](#categorical-features)):
   ```python
   from sklearn.compose import ColumnTransformer
@@ -382,7 +404,10 @@ and GA; `--spea2` and `--ns` select the alternatives.
 - **JSON format**: `json::dump` produces output byte-identical to
   `suprb.json.dump()` (same key order, separators, float representation,
   class names `class:suprb....`, including `matching_type__bounds`). As in Python,
-  only the elitist's rules are stored.
+  only the elitist's rules are stored. A non-zero default rule adds the config
+  entry `default_rule` and a top-level `default_rule` (stored like a pool rule);
+  with `Zero` the file stays in the reference format. Files without the entry
+  load with the zero default.
 - **Verified in both directions**: Models trained in C++ load in Python and
   vice versa. Predictions agree up to floating-point rounding
   (max. deviation 6.7e-16 C++→Python, 8.9e-16 Python→C++). The fixture is located in

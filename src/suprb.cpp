@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <iostream>
@@ -160,6 +161,11 @@ SupRB& SupRB::fit(const Matrix& X, const Vector& y) {
     input_space_ = rule_discovery->init && rule_discovery->init->bounds ? rule_discovery->init->bounds
                                                                          : std::make_shared<const Bounds>(estimate_bounds(X));
 
+    // The default rule is fitted once on all training data; every solution mixes it in.
+    default_rule_ = make_default_rule(default_rule, X, y, schema_, input_space_,
+                                      rule_discovery->init ? rule_discovery->init->model.alpha : 0.01);
+    solution_composition->init->mixing->default_rule = default_rule_;
+
     // Fresh pool; solutions and optimizers refer to it by pointer.
     pool_ = std::make_shared<Pool>();
     solution_composition->pool = pool_.get();
@@ -244,6 +250,16 @@ SupRB& SupRB::fit(const Matrix& X, const Vector& y) {
     // The pool may have grown after the last SC (cannot happen in the main loop, but be safe).
     elitist_.genome.resize(pool_->size(), 0);
     is_fitted_ = true;
+
+    std::vector<uint8_t> matched;
+    elitist_.predict(X, /*cache=*/true, &matched);
+    const size_t n_default = static_cast<size_t>(std::count(matched.begin(), matched.end(), uint8_t{0}));
+    if (n_default > 0) {
+        std::ostringstream os;
+        os << n_default << " of " << X.rows << " training samples are not matched by any rule of the elitist "
+           << "and are predicted by the default rule ('" << to_string(default_rule) << "').";
+        message(FitMessage::Level::Info, os.str());
+    }
 
     if (verbose >= 1)
         std::cout << "Final training score: " << format_double_python(r2_score(y, elitist_.predict(X, true)))
@@ -350,6 +366,9 @@ Vector SupRB::predict(const Matrix& X, PredictionReport* report) const {
 
 Config SupRB::get_config() const {
     Config cfg;
+    // Written only when it differs from the reference behaviour, so that the
+    // Python reference can still read the configuration of default models.
+    if (default_rule != DefaultRule::Zero) cfg.add("default_rule", to_string(default_rule));
     cfg.add("early_stopping_delta", early_stopping_delta);
     cfg.add("early_stopping_patience", early_stopping_patience);
     // The C++ port always uses OrderedBound. Exporting it explicitly (instead of

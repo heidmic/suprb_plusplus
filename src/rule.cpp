@@ -167,6 +167,45 @@ void Rule::min_range(double mr) {
     }
 }
 
+RulePtr make_default_rule(DefaultRule kind, const Matrix& X, const Vector& y, const SchemaPtr& schema,
+                          std::shared_ptr<const Bounds> input_space, double alpha) {
+    if (X.rows == 0 || X.rows != y.size()) throw std::invalid_argument("make_default_rule: bad training data");
+    auto r = std::make_shared<Rule>(estimate_bounds(X), std::move(input_space), Ridge(alpha),
+                                    std::make_shared<PseudoAccuracy>());
+    if (schema) {
+        r->schema = schema;
+        for (uint32_t k : schema->cardinality) r->categories.emplace_back(k, /*all=*/true);
+    }
+    if (kind == DefaultRule::Linear) {
+        r->fit(X, y);  // the bounding box (and all categories) match every training sample
+        if (r->match_idx.size() != X.rows) throw std::logic_error("make_default_rule: not all samples matched");
+        return r;
+    }
+
+    double c = 0.0;
+    if (kind == DefaultRule::Mean) {
+        for (double v : y) c += v;
+        c /= static_cast<double>(y.size());
+    }
+    r->model.coef.assign(X.cols, 0.0);
+    r->model.intercept = c;
+    if (schema)
+        for (uint32_t k : schema->cardinality) r->category_coef.emplace_back(k, 0.0);
+    r->n_samples = X.rows;
+    r->match_idx.resize(X.rows);
+    std::iota(r->match_idx.begin(), r->match_idx.end(), 0u);
+    r->match_bits.assign((X.rows + 63) / 64, ~uint64_t{0});
+    if (X.rows % 64) r->match_bits.back() = (uint64_t{1} << (X.rows % 64)) - 1;
+    r->pred.assign(X.rows, c);
+    double se = 0.0;
+    for (double v : y) se += (v - c) * (v - c);
+    r->error = std::max(se / static_cast<double>(X.rows), 1e-4);
+    r->experience = static_cast<double>(X.rows);
+    r->is_fitted = true;
+    r->fitness = (*r->fitness_fn)(*r);
+    return r;
+}
+
 double Rule::hamming(const Rule& other) const {
     if (n_samples != other.n_samples || n_samples == 0)
         throw std::logic_error("Rule::hamming: rules were fitted on different data");

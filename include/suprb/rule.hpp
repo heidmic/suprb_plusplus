@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -172,5 +173,35 @@ private:
 
 using RulePtr = std::shared_ptr<Rule>;
 using Pool = std::vector<RulePtr>;
+
+// ---------------------------------------------------------------- default rule
+/// Prediction for samples that no selected rule matches (SupRB::default_rule).
+enum class DefaultRule {
+    Zero,    // 0, as the Python reference (= the training mean for a standardised target)
+    Mean,    // mean of the training target
+    Linear,  // ridge model fitted on all training samples
+};
+
+inline std::string to_string(DefaultRule d) {
+    switch (d) {
+        case DefaultRule::Mean: return "mean";
+        case DefaultRule::Linear: return "linear";
+        default: return "zero";
+    }
+}
+inline DefaultRule default_rule_from_string(const std::string& s) {
+    if (s == "zero") return DefaultRule::Zero;
+    if (s == "mean") return DefaultRule::Mean;
+    if (s == "linear") return DefaultRule::Linear;
+    throw std::invalid_argument("default_rule must be 'zero', 'mean' or 'linear', got '" + s + "'");
+}
+
+/// The default rule fitted on all of (X, y): it covers the bounding box of X
+/// (every category, if `schema` is set), its match set is all samples and its
+/// local model is constant (Zero, Mean) or ridge with `alpha` (Linear). It is
+/// never matched like a pool rule; the mixing model evaluates it where no
+/// selected rule matches.
+RulePtr make_default_rule(DefaultRule kind, const Matrix& X, const Vector& y, const SchemaPtr& schema,
+                          std::shared_ptr<const Bounds> input_space, double alpha);
 
 }  // namespace suprb

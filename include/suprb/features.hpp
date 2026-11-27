@@ -24,7 +24,7 @@ namespace suprb {
 /// How rules treat categories that were not seen during training (predict only).
 enum class UnknownCategory {
     DontCare,  ///< matched only by rules that admit *every* category of that feature
-    NoMatch,   ///< matched by no rule (the sample falls back to the default prediction 0)
+    NoMatch,   ///< matched by no rule (the sample falls back to the default rule)
 };
 
 inline const char* to_string(UnknownCategory u) { return u == UnknownCategory::DontCare ? "dontcare" : "nomatch"; }

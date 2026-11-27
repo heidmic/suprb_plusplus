@@ -30,6 +30,11 @@ struct MixingModel : Component {
     /// predictions), otherwise matching and local models are evaluated anew.
     virtual Vector operator()(const Matrix& X, const std::vector<const Rule*>& subpopulation, bool cache,
                               const MixingOptions& options = {}) const = 0;
+
+    /// Predicts the rows no selected rule matches (null: 0). Set by SupRB::fit
+    /// (like SolutionFitness::max_genome_length); with `cache`, it must have been
+    /// fitted on the same training data (see make_default_rule).
+    std::shared_ptr<const Rule> default_rule;
 };
 
 /// Weighted average of the matching rules' predictions with weights

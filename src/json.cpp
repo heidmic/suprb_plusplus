@@ -595,6 +595,9 @@ JsonValue dump(const SupRB& model, const std::string& filename, int indent) {
     doc["pool"] = pool;
     doc["input_space"] = bounds_to_json(model.input_space()).dump();
     if (const auto& s = model.schema()) doc["feature_schema"] = schema_to_json(*s);
+    // Like the config entry, only for non-zero defaults (a missing entry means 0).
+    if (model.default_rule != DefaultRule::Zero && model.default_rule_model())
+        doc["default_rule"] = rule_to_json(*model.default_rule_model());
 
     if (!filename.empty()) {
         std::ofstream f(filename, std::ios::binary);
@@ -623,6 +626,7 @@ LoadedModel load_from_string(const std::string& text) {
     auto input_space = std::make_shared<const Bounds>(m.input_space);
     if (doc.contains("feature_schema")) m.schema = schema_from_json(doc.at("feature_schema"), m.input_space.dims());
     for (const auto& jr : doc.at("pool").as_array()) m.pool.push_back(rule_from_json(jr, input_space, m.schema));
+    if (doc.contains("default_rule")) m.default_rule = rule_from_json(doc.at("default_rule"), input_space, m.schema);
     return m;
 }
 
@@ -642,8 +646,9 @@ Vector LoadedModel::predict(const Matrix& X, PredictionReport* report) const {
     std::vector<const Rule*> sub;
     sub.reserve(pool.size());
     for (const auto& r : pool) sub.push_back(r.get());
-    return predict_with_report(ErrorExperienceHeuristic(experience_weight), sub, X, input_space, schema.get(), report,
-                               print_warnings);
+    ErrorExperienceHeuristic mixing(experience_weight);
+    mixing.default_rule = default_rule;
+    return predict_with_report(mixing, sub, X, input_space, schema.get(), report, print_warnings);
 }
 
 }  // namespace json

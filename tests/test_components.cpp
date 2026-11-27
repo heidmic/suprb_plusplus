@@ -596,8 +596,10 @@ void test_history(const Matrix& X, const Vector& y) {
     es.fit(X, y);
     CHECK(es.stop_reason() == "early_stopping" && es.history().size() == 2);
     CHECK(es.history()[0].early_stopping_counter == 1 && es.history()[1].early_stopping_counter == 2);
-    CHECK(es.messages().size() == 1 && es.messages()[0].level == FitMessage::Level::Info);
+    // (a second Info message may report training samples left to the default rule)
+    CHECK(!es.messages().empty() && es.messages()[0].level == FitMessage::Level::Info);
     CHECK(es.messages()[0].text.find("stopped early after 2 cycles") != std::string::npos);
+    for (const auto& msg : es.messages()) CHECK(msg.level == FitMessage::Level::Info);
 
     // request_stop from the callback; elitist stays usable
     SupRB st = tiny(std::make_shared<rd::ES1xLambda>(20, 5, '&', 5));

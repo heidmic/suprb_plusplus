@@ -8,7 +8,8 @@
 //                  components as "class:<python.module.ClassName>" },
 //     "pool":    [ { "error_", "experience_", "match": {"bounds": "<json string>"},
 //                    "is_fitted_", "model": {"coef_": "<json string>", "intercept_"} }, ... ],
-//     "input_space": "<json string>" }
+//     "input_space": "<json string>",
+//     "default_rule": { rule as in "pool" }   (only if config "default_rule" is not "zero") }
 //
 // As in Python, nested arrays are stored as JSON *strings* and the pool only
 // contains the rules of the elitist (Python performs `_cleanup()` before dumping).
@@ -142,6 +143,7 @@ public:
     Vector predict(const Matrix& X, PredictionReport* report = nullptr) const;
 
     std::vector<std::shared_ptr<Rule>> pool;
+    std::shared_ptr<const Rule> default_rule;  // null (prediction 0) if the file has none
     Bounds input_space;
     std::shared_ptr<const FeatureSchema> schema;  // null unless the model has categorical features
     double elitist_error = 0.0;

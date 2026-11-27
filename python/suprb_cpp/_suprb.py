@@ -168,6 +168,7 @@ def _check_int(name, value, minimum):
 
 
 _UNKNOWN_CATEGORY = ("dontcare", "nomatch")
+_DEFAULT_RULE = ("zero", "mean", "linear")
 # Every rule stores a bitset and k one-hot coefficients per categorical feature.
 _MAX_CATEGORIES = 2**16
 
@@ -233,12 +234,19 @@ class SupRB(RegressorMixin, BaseEstimator):
     unknown_category : {"dontcare", "nomatch"}, default="dontcare"
         Treatment of codes not in ``0..k-1`` (including NaN) in ``predict``:
         ``"dontcare"`` — only rules admitting *every* category of that feature
-        match; ``"nomatch"`` — no rule matches (prediction 0, like uncovered
+        match; ``"nomatch"`` — no rule matches (default rule, like uncovered
         numeric inputs). Unknown codes are an error in ``fit``.
     categorical_mutation : CategoryBitFlip or CategoryIncrease, default=None
         Mutation of the category sets in rule discovery. ``None``:
         ``CategoryIncrease`` for ``HalfnormIncrease``/``UniformIncrease``, else
         ``CategoryBitFlip``.
+    default_rule : {"zero", "mean", "linear"}, default="zero"
+        Prediction for samples that no rule of a solution matches (C++
+        extension): ``"zero"`` as the reference, ``"mean"`` the training mean of
+        ``y``, ``"linear"`` a Ridge model fitted once on all training data. The
+        default rule is part of every solution: solution composition sees its
+        predictions in the error, it does not count towards the complexity and
+        it cannot be deselected (``default_rule_``).
 
     Attributes
     ----------
@@ -257,7 +265,7 @@ class SupRB(RegressorMixin, BaseEstimator):
         pareto_front_size`` and, for multi-objective SC, ``objectives``
         (n_iterations, n_objectives). ``coverage`` is the share of training
         samples matched by at least one rule of the elitist (unmatched samples
-        are predicted as 0). Kept by pickling, empty for JSON-loaded models.
+        are predicted by the default rule). Kept by pickling, empty for JSON-loaded models.
     stop_reason_ : str
         ``"completed"``, ``"early_stopping"``, ``"callback"`` or ``"error"``.
     initial_rules_accepted_ : int
@@ -265,6 +273,10 @@ class SupRB(RegressorMixin, BaseEstimator):
         Indices of the categorical columns (empty for purely numeric data).
     categorical_cardinalities_ : ndarray of int
         Number of categories per entry of ``categorical_features_``.
+    default_rule_ : Rule
+        The fitted default rule; ``default_rule_.predict(X)`` is what unmatched
+        samples get (its ``bounds`` are the bounding box of the training data
+        and play no role in matching).
 
     Events are also reported on the ``logging`` logger ``"suprb_cpp"`` (INFO:
     early stop / stop by callback, DEBUG: fit summary) and as
@@ -297,6 +309,7 @@ class SupRB(RegressorMixin, BaseEstimator):
         categorical_cardinalities=None,
         unknown_category: str = "dontcare",
         categorical_mutation=None,
+        default_rule: str = "zero",
     ):
         self.rule_discovery = rule_discovery
         self.solution_composition = solution_composition
@@ -315,6 +328,7 @@ class SupRB(RegressorMixin, BaseEstimator):
         self.categorical_cardinalities = categorical_cardinalities
         self.unknown_category = unknown_category
         self.categorical_mutation = categorical_mutation
+        self.default_rule = default_rule
 
     # ------------------------------------------------------------------ sklearn tags
     def __sklearn_tags__(self):
@@ -431,7 +445,14 @@ class SupRB(RegressorMixin, BaseEstimator):
             categorical_cardinalities=categorical[1],
             unknown_category=self.unknown_category,
             categorical_mutation=to_spec(self.categorical_mutation),
+            default_rule=self._check_choice("default_rule", self.default_rule, _DEFAULT_RULE),
         )
+
+    @staticmethod
+    def _check_choice(name, value, choices):
+        if not isinstance(value, str) or value not in choices:
+            raise ValueError(f"{name} must be one of {choices}, got {value!r}")
+        return value
 
     def fit(self, X, y, cleanup: bool = False):
         """Fit SupRB.
@@ -605,6 +626,20 @@ class SupRB(RegressorMixin, BaseEstimator):
     def pool_(self) -> list[Rule]:
         check_is_fitted(self, "model_")
         return [self._rule(d) for d in self.model_.pool()]
+
+    @property
+    def default_rule_(self) -> Rule:
+        check_is_fitted(self, "model_")
+        d = self.model_.default_rule()
+        if d is None:  # JSON files without a default rule: constant 0
+            space = self.input_space_
+            d = dict(bounds=space, coef=np.zeros(len(space)), intercept=0.0, error=float("nan"),
+                     fitness=float("nan"), experience=0.0, is_fitted=True)
+            s = self.model_.schema()
+            if s is not None:
+                d["categories"] = tuple(np.arange(k) for k in s["cardinalities"])
+                d["category_coef"] = tuple(np.zeros(k) for k in s["cardinalities"])
+        return self._rule(d)
 
     @property
     def elitist_(self) -> Solution:

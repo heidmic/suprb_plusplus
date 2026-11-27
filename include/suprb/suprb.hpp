@@ -88,6 +88,10 @@ public:
     int n_jobs = 1;                        // threads for RD (ES); <= 0: all hardware threads
     int early_stopping_patience = -1;      // only for single-objective SC
     double early_stopping_delta = 0.0;
+    /// Prediction for samples no rule of the elitist matches, during SC (it enters
+    /// the solution error, but not the complexity) and in predict(). It is part
+    /// of every solution and cannot be deselected.
+    DefaultRule default_rule = DefaultRule::Zero;
     bool rethrow_errors = false;
     bool print_warnings = true;  // print fit warnings/errors (always in messages()) and predict() warnings on stderr
 
@@ -119,6 +123,8 @@ public:
     const Bounds& input_space() const { return *input_space_; }
     /// Feature schema of the last fit (null if all features are numeric).
     const SchemaPtr& schema() const { return schema_; }
+    /// The fitted default rule (see `default_rule`; null before fit).
+    const Rule* default_rule_model() const { return default_rule_.get(); }
     const std::vector<IterationRecord>& history() const { return history_; }
     const std::vector<FitMessage>& messages() const { return messages_; }
     /// Rules accepted by the initial rule discovery (n_initial_rules requested).
@@ -142,6 +148,7 @@ private:
     Solution elitist_;
     std::shared_ptr<const Bounds> input_space_ = std::make_shared<Bounds>();
     SchemaPtr schema_;
+    std::shared_ptr<const Rule> default_rule_;
     bool is_fitted_ = false;
     bool is_error_ = false;
     size_t n_features_in_ = 0;

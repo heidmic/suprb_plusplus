@@ -632,8 +632,13 @@ public:
           size_t n_initial_rules, size_t n_rules, std::optional<uint64_t> random_state, int verbose, int n_jobs,
           int early_stopping_patience, double early_stopping_delta, std::vector<size_t> categorical_features,
           std::vector<uint32_t> categorical_cardinalities, const std::string& unknown_category,
-          py::object categorical_mutation) {
+          py::object categorical_mutation, const std::string& default_rule) {
         est_ = std::make_unique<SupRB>();
+        try {
+            est_->default_rule = default_rule_from_string(default_rule);
+        } catch (const std::invalid_argument& e) {
+            throw ConfigError(e.what());
+        }
         est_->categorical_features = std::move(categorical_features);
         est_->categorical_cardinalities = std::move(categorical_cardinalities);
         try {
@@ -771,6 +776,12 @@ public:
         return l;
     }
 
+    /// The fitted default rule; None for JSON files without one (default 0).
+    py::object default_rule() const {
+        const Rule* r = loaded_ ? loaded_->default_rule.get() : est_->default_rule_model();
+        return r ? py::object(rule_to_dict(*r)) : py::none();
+    }
+
     py::dict elitist() const {
         if (loaded_) {
             py::dict d;
@@ -846,13 +857,15 @@ PYBIND11_MODULE(_core, m) {
 
     py::class_<Model>(m, "Model")
         .def(py::init<py::object, py::object, py::object, size_t, size_t, size_t, std::optional<uint64_t>, int, int,
-                      int, double, std::vector<size_t>, std::vector<uint32_t>, const std::string&, py::object>(),
+                      int, double, std::vector<size_t>, std::vector<uint32_t>, const std::string&, py::object,
+                      const std::string&>(),
              py::arg("rule_discovery"), py::arg("solution_composition"), py::arg("matching_type"), py::arg("n_iter"),
              py::arg("n_initial_rules"), py::arg("n_rules"), py::arg("random_state"), py::arg("verbose"),
              py::arg("n_jobs"), py::arg("early_stopping_patience"), py::arg("early_stopping_delta"),
              py::arg("categorical_features") = std::vector<size_t>{},
              py::arg("categorical_cardinalities") = std::vector<uint32_t>{},
-             py::arg("unknown_category") = "dontcare", py::arg("categorical_mutation") = py::none())
+             py::arg("unknown_category") = "dontcare", py::arg("categorical_mutation") = py::none(),
+             py::arg("default_rule") = "zero")
         .def_static("from_json", &Model::from_json, py::arg("text"))
         .def("fit", &Model::fit, py::arg("X"), py::arg("y"), py::arg("callback") = py::none())
         .def("history", &Model::history)
@@ -865,6 +878,7 @@ PYBIND11_MODULE(_core, m) {
         .def("config_json", &Model::config_json)
         .def("pool", &Model::pool)
         .def("elitist", &Model::elitist)
+        .def("default_rule", &Model::default_rule)
         .def("pareto_front", &Model::pareto_front)
         .def("input_space", &Model::input_space)
         .def("schema", &Model::schema)

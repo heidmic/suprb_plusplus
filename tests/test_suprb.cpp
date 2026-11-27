@@ -328,6 +328,74 @@ void test_prediction_report(const Matrix& X, const Vector& y) {
     CHECK(PredictionReport{}.summary().empty());
 }
 
+/// default_rule: fitted once on all training data, used for every unmatched
+/// sample in SC (error) and predict, exported to JSON only if not Zero.
+void test_default_rule(const Matrix& X, const Vector& y) {
+    // make_default_rule: constant and ridge variants
+    const auto space = std::make_shared<const Bounds>(estimate_bounds(X));
+    const auto zero = make_default_rule(DefaultRule::Zero, X, y, nullptr, space, 0.01);
+    const auto mean = make_default_rule(DefaultRule::Mean, X, y, nullptr, space, 0.01);
+    const auto lin = make_default_rule(DefaultRule::Linear, X, y, nullptr, space, 0.01);
+    double y_mean = 0.0;
+    for (double v : y) y_mean += v / static_cast<double>(y.size());
+    CHECK(zero->model.intercept == 0.0 && zero->pred == Vector(X.rows, 0.0) && zero->match_idx.size() == X.rows);
+    CHECK(std::abs(mean->model.intercept - y_mean) < 1e-12 && mean->experience == static_cast<double>(X.rows));
+    Ridge ref(0.01);
+    std::vector<uint32_t> all(X.rows);
+    for (size_t i = 0; i < X.rows; ++i) all[i] = static_cast<uint32_t>(i);
+    ref.fit(X, y, all);
+    CHECK(std::abs(lin->model.coef[0] - ref.coef[0]) < 1e-12 && std::abs(lin->model.intercept - ref.intercept) < 1e-12);
+    CHECK(lin->match_idx.size() == X.rows && lin->pred.size() == X.rows);
+    CHECK(to_string(default_rule_from_string("linear")) == "linear");
+    bool threw = false;
+    try {
+        default_rule_from_string("median");
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    CHECK(threw);
+
+    for (DefaultRule kind : {DefaultRule::Zero, DefaultRule::Mean, DefaultRule::Linear}) {
+        SupRB m = make_model(false, false, 21, 1);
+        m.n_iter = 3;
+        m.print_warnings = false;
+        m.default_rule = kind;
+        m.fit(X, y);
+        const Rule* d = m.default_rule_model();
+        CHECK(d != nullptr);
+        // unmatched training samples get the default rule's prediction; the SC error includes them
+        PredictionReport rep;
+        const Vector p = m.predict(X, &rep);
+        for (uint32_t i : rep.unmatched) CHECK(p[i] == d->predict_row(X.row(i)));
+        CHECK(std::abs(m.elitist().error - std::max(mse(y, p), 1e-4)) < 1e-12);
+        CHECK(m.elitist().complexity == m.elitist().subpopulation().size());  // the default rule is not counted
+        if (!rep.unmatched.empty()) {
+            CHECK(!m.messages().empty() &&
+                  m.messages().back().text.find("predicted by the default rule ('" + to_string(kind) + "')") !=
+                      std::string::npos);
+        }
+        // JSON: config entry and rule only for non-zero defaults; predictions identical after loading
+        const JsonValue doc = json::dump(m, "");
+        CHECK(doc.contains("default_rule") == (kind != DefaultRule::Zero));
+        CHECK(doc.at("config").contains("default_rule") == (kind != DefaultRule::Zero));
+        auto loaded = json::load_from_string(doc.dump());
+        loaded.print_warnings = false;
+        Matrix Xq(50, 1);
+        for (size_t i = 0; i < Xq.rows; ++i) Xq(i, 0) = -1.2 + 2.4 * static_cast<double>(i) / 49.0;
+        CHECK(loaded.predict(Xq) == m.predict(Xq));
+    }
+
+    // A linear default can replace rules: on a linear target SC needs (almost) none.
+    Vector y_lin(X.rows);
+    for (size_t i = 0; i < X.rows; ++i) y_lin[i] = 0.9 * X(i, 0);
+    SupRB a = make_model(false, false, 5, 1), b = make_model(false, false, 5, 1);
+    b.default_rule = DefaultRule::Linear;
+    a.fit(X, y_lin);
+    b.fit(X, y_lin);
+    CHECK(b.elitist().complexity <= a.elitist().complexity);
+    CHECK(b.elitist().error <= a.elitist().error);
+}
+
 std::vector<std::vector<double>> read_csv_rows(const std::string& path) {
     std::ifstream f(path);
     std::vector<std::vector<double>> rows;
@@ -377,6 +445,7 @@ int main() {
         for (bool spea2 : {false, true}) test_combination(ns, spea2, X, y, Xt, yt);
     test_edge_cases(X, y);
     test_prediction_report(X, y);
+    test_default_rule(X, y);
     test_python_interop();
 
     if (failures) {
