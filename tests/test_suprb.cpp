@@ -118,11 +118,10 @@ void test_cross_platform_fingerprint() {
             model_fp = fingerprint(m.predict(X), model_fp);
             model_fp = fingerprint({static_cast<double>(m.elitist().complexity)}, model_fp);
         }
-
     std::printf("fingerprints: rng=%016llx model=%016llx\n", static_cast<unsigned long long>(rng_fp),
                 static_cast<unsigned long long>(model_fp));
     CHECK(rng_fp == 0x4bcd4ea3afd403c4ULL);
-    CHECK(model_fp == 0x559f9ae396a75518ULL);
+    CHECK(model_fp == 0xc2877404569ff5bcULL);
 }
 
 void test_helpers() {

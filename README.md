@@ -28,8 +28,9 @@ Dependencies: none apart from the C++17 standard library and threads.
 ### CMake (recommended)
 
 ```sh
+( cmake -E rm -rf build )
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
+cmake --build build -j --config Release
 ctest --test-dir build --output-on-failure # hint: you might need ctest --test-dir build -C Release --output-on-failure
 ```
 
