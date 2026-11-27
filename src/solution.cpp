@@ -9,9 +9,11 @@ namespace suprb {
 
 // ---------------------------------------------------------------- mixing
 Vector ErrorExperienceHeuristic::operator()(const Matrix& X, const std::vector<const Rule*>& subpopulation,
-                                            bool cache) const {
+                                            bool cache, const MixingOptions& options) const {
+    std::vector<uint8_t>* matched = options.matched;
     const size_t n = X.rows;
     Vector pred(n, 0.0);
+    if (matched) matched->assign(n, 0);
     if (subpopulation.empty()) return pred;
     Vector tau_sum(n, 0.0);
 
@@ -39,7 +41,10 @@ Vector ErrorExperienceHeuristic::operator()(const Matrix& X, const std::vector<c
             }
         }
     }
+    // Rows without a contributing rule keep the default prediction 0.
     for (size_t i = 0; i < n; ++i) pred[i] /= (tau_sum[i] == 0.0 ? 1.0 : tau_sum[i]);
+    if (matched)
+        for (size_t i = 0; i < n; ++i) (*matched)[i] = tau_sum[i] > 0.0 ? 1 : 0;
     return pred;
 }
 
@@ -81,7 +86,11 @@ std::vector<const Rule*> Solution::subpopulation() const {
     return out;
 }
 
-Vector Solution::predict(const Matrix& X, bool cache) const { return (*mixing)(X, subpopulation(), cache); }
+Vector Solution::predict(const Matrix& X, bool cache, std::vector<uint8_t>* matched) const {
+    MixingOptions options;
+    options.matched = matched;
+    return (*mixing)(X, subpopulation(), cache, options);
+}
 
 Solution& Solution::fit(const Matrix& X, const Vector& y) {
     const Vector pred = predict(X, /*cache=*/true);

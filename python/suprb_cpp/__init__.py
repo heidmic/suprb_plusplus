@@ -16,7 +16,17 @@ import types
 
 from . import _core
 from ._components import Component, registry
-from ._suprb import PopulationEmptyWarning, Rule, Solution, SupRB, to_spec
+from ._suprb import (
+    DefaultRuleWarning,
+    OutOfBoundsWarning,
+    PopulationEmptyWarning,
+    PredictionWarning,
+    Rule,
+    Solution,
+    SupRB,
+    UnknownCategoryWarning,
+    to_spec,
+)
 
 __version__ = "1.0.0"
 
@@ -67,4 +77,5 @@ def available_components() -> list[str]:
     return list(_core.available_components())
 
 
-__all__ = ["SupRB", "Rule", "Solution", "PopulationEmptyWarning", "Component", "available_components", "to_spec", "json", "__version__"]
+__all__ = ["SupRB", "Rule", "Solution", "PopulationEmptyWarning", "PredictionWarning", "OutOfBoundsWarning",
+           "UnknownCategoryWarning", "DefaultRuleWarning", "Component", "available_components", "to_spec", "json", "__version__"]

@@ -280,6 +280,54 @@ void test_edge_cases(const Matrix& X, const Vector& y) {
         CHECK(iterations == 2);
     }
 }
+/// predict(X, &report): out-of-bounds and unmatched samples are reported
+/// independently, identically for SupRB and the JSON-loaded model.
+void test_prediction_report(const Matrix& X, const Vector& y) {
+    SupRB m = make_model(false, false, 21, 1);
+    m.n_iter = 3;  // few rules: some gaps between them
+    m.print_warnings = false;
+    m.fit(X, y);
+    const auto rules = m.elitist().subpopulation();
+    const double lo = m.input_space().lower[0], hi = m.input_space().upper[0];
+
+    Matrix Xq(203, 1);
+    for (size_t i = 0; i < 200; ++i) Xq(i, 0) = lo + (hi - lo) * static_cast<double>(i) / 199.0;
+    Xq(200, 0) = hi + 0.5;
+    Xq(201, 0) = lo - 1e-9;
+    Xq(202, 0) = std::nan("");
+    PredictionReport rep;
+    const Vector p = m.predict(Xq, &rep);
+
+    CHECK(rep.n_samples == Xq.rows);
+    CHECK((rep.out_of_bounds == std::vector<uint32_t>{200, 201, 202}));
+    CHECK(rep.out_of_bounds_per_feature == std::vector<size_t>{3});
+    CHECK(rep.unknown_category.empty());
+    std::vector<uint32_t> expected;
+    for (size_t i = 0; i < Xq.rows; ++i) {
+        bool any = false;
+        for (const Rule* r : rules) any |= r->matches(Xq.row(i));
+        if (!any) expected.push_back(static_cast<uint32_t>(i));
+    }
+    CHECK(rep.unmatched == expected);
+    for (uint32_t i : rep.unmatched) CHECK(p[i] == 0.0);
+    CHECK(rep.summary().find("3 of 203 samples (1.5%) are outside the training input space") != std::string::npos);
+
+    // Without a report the predictions are the same.
+    CHECK(m.predict(Xq) == p);
+
+    const auto loaded = json::load_from_string(json::dump(m, "").dump());
+    PredictionReport rep2;
+    auto quiet = loaded;
+    quiet.print_warnings = false;
+    CHECK(quiet.predict(Xq, &rep2) == p);
+    CHECK(rep2.unmatched == rep.unmatched && rep2.out_of_bounds == rep.out_of_bounds);
+
+    PredictionReport none;
+    m.predict(X, &none);
+    CHECK(none.out_of_bounds.empty());  // the training data defines the input space
+    CHECK(PredictionReport{}.summary().empty());
+}
+
 std::vector<std::vector<double>> read_csv_rows(const std::string& path) {
     std::ifstream f(path);
     std::vector<std::vector<double>> rows;
@@ -328,6 +376,7 @@ int main() {
     for (bool ns : {false, true})
         for (bool spea2 : {false, true}) test_combination(ns, spea2, X, y, Xt, yt);
     test_edge_cases(X, y);
+    test_prediction_report(X, y);
     test_python_interop();
 
     if (failures) {

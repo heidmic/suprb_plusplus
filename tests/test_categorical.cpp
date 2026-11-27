@@ -343,6 +343,13 @@ void test_end_to_end() {
     for (double v : p_nm) all_zero &= (v == 0.0);
     CHECK(all_zero);
     for (double v : p_dc) CHECK(std::isfinite(v));
+    // ... and both are reported: unknown categories are not out of bounds, nomatch leaves them unmatched.
+    PredictionReport rep;
+    nm.print_warnings = false;
+    nm.predict(Xu, &rep);
+    CHECK(rep.n_samples == Xu.rows && rep.unknown_category.size() == Xu.rows);
+    CHECK(rep.unmatched.size() == Xu.rows);
+    CHECK(rep.out_of_bounds_per_feature.size() == 2 && rep.out_of_bounds_per_feature[1] == 0);
     // Training is unaffected by the policy (it only applies to unseen categories).
     CHECK(nm.predict(Xt) == cat.predict(Xt));
 

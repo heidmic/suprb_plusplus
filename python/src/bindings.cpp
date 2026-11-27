@@ -666,11 +666,13 @@ public:
         est_->early_stopping_patience = early_stopping_patience;
         est_->early_stopping_delta = early_stopping_delta;
         est_->rethrow_errors = true;  // the Python layer turns errors into warnings like suprb does
+        est_->print_warnings = false;  // reported by the Python layer (warnings / logging)
     }
 
     static std::unique_ptr<Model> from_json(const std::string& text) {
         auto m = std::unique_ptr<Model>(new Model());
         m->loaded_ = std::make_unique<json::LoadedModel>(json::load_from_string(text));
+        m->loaded_->print_warnings = false;  // reported by the Python layer
         m->json_ = text;
         return m;
     }
@@ -682,7 +684,6 @@ public:
         const Vector y = to_vector(ya);
         if (X.rows != y.size()) throw std::invalid_argument("X and y have inconsistent numbers of samples");
 
-        est_->print_warnings = false;  // reported by the Python layer (warnings / logging)
         est_->on_iteration = [this, &callback](const SupRB& s, size_t) {
             py::gil_scoped_acquire gil;
             if (PyErr_CheckSignals() != 0) throw Interrupted{};
@@ -708,15 +709,31 @@ public:
         est_->on_iteration = nullptr;
     }
 
-    py::array_t<double> predict(const py::array_t<double, py::array::c_style | py::array::forcecast>& Xa) const {
+    /// Predictions; with `report`, a tuple (predictions, dict) where the dict holds
+    /// the PredictionReport as int64 row-index arrays plus per-feature counts.
+    py::object predict(const py::array_t<double, py::array::c_style | py::array::forcecast>& Xa, bool report) const {
         const Matrix X = to_matrix(Xa);
         Vector pred;
+        PredictionReport r;
         {
             py::gil_scoped_release nogil;
-            if (loaded_) pred = loaded_->predict(X);
-            else pred = est_->predict(X);
+            if (loaded_) pred = loaded_->predict(X, report ? &r : nullptr);
+            else pred = est_->predict(X, report ? &r : nullptr);
         }
-        return to_numpy(pred);
+        if (!report) return to_numpy(pred);
+        auto rows = [](const std::vector<uint32_t>& v) {
+            py::array_t<int64_t> a(static_cast<py::ssize_t>(v.size()));
+            std::copy(v.begin(), v.end(), a.mutable_data());
+            return a;
+        };
+        py::dict d;
+        d["unmatched"] = rows(r.unmatched);
+        d["out_of_bounds"] = rows(r.out_of_bounds);
+        d["unknown_category"] = rows(r.unknown_category);
+        py::array_t<int64_t> per(static_cast<py::ssize_t>(r.out_of_bounds_per_feature.size()));
+        std::copy(r.out_of_bounds_per_feature.begin(), r.out_of_bounds_per_feature.end(), per.mutable_data());
+        d["out_of_bounds_per_feature"] = per;
+        return py::make_tuple(to_numpy(pred), d);
     }
 
     std::string to_json(int indent) const {
@@ -732,6 +749,7 @@ public:
         if (loaded_) return;
         const std::string text = to_json(-1);
         loaded_ = std::make_unique<json::LoadedModel>(json::load_from_string(text));
+        loaded_->print_warnings = false;
         json_ = text;
         est_.reset();
     }
@@ -841,7 +859,7 @@ PYBIND11_MODULE(_core, m) {
         .def("messages", &Model::messages)
         .def_property_readonly("stop_reason", &Model::stop_reason)
         .def_property_readonly("initial_rules_accepted", &Model::initial_rules_accepted)
-        .def("predict", &Model::predict, py::arg("X"))
+        .def("predict", &Model::predict, py::arg("X"), py::arg("report") = false)
         .def("to_json", &Model::to_json, py::arg("indent") = -1)
         .def("cleanup", &Model::cleanup)
         .def("config_json", &Model::config_json)

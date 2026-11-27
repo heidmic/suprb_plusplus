@@ -59,12 +59,13 @@ to stderr.
 
 | Suite | Contents |
 |---|---|
-| `tests/test_suprb.cpp` | End-to-end ES/NS × GA/SPEA2, reproducibility, `n_jobs` independence, JSON round trip, Python fixture, SC helper functions, early stopping |
+| `tests/test_suprb.cpp` | End-to-end ES/NS × GA/SPEA2, reproducibility, `n_jobs` independence, JSON round trip, Python fixture, SC helper functions, early stopping, prediction report |
 | `tests/test_categorical.cpp` | Categorical features: schema, matching, volume, one-hot ridge against an explicit design matrix, mutation/crossover, reproducibility/`n_jobs`, unknown categories, validation, JSON round trip and error cases, benefit over ordinal codes |
 | `tests/test_components.cpp` | Semantics of every RD operator (mutation, init, origin, selection, acceptance, constraints, crossover), novelty search types/archives/computations, all RD configurations as smoke tests, errors in worker threads, input validation, console output per `verbose` level, ridge fallback for singular systems, JSON parser/formatting/error cases, history/messages/`request_stop` |
 | `python/tests/test_sklearn.py` | sklearn protocol, Pipeline/CV/GridSearch, pickle, threads, KeyboardInterrupt, Python interop |
 | `python/tests/test_categorical.py` | Categorical features via Python: rule views against the model (including unknown codes), specification by index/mask/name, cardinalities, `dontcare`/`nomatch`, NaN handling, parameter validation, both mutation operators and the default, JSON/pickle/`cleanup`, pipeline with `OrdinalEncoder` + `GridSearchCV` |
 | `python/tests/test_behaviour.py` | Early stopping (termination, message, ignored for MO), `verbose` levels, parameter validation, NotFitted, rule views, JSON edge cases, `history_` (consistency with the fitted state, independently recomputed coverage, MO, pickle/JSON), callback (stop, exceptions, clone), logging/warnings |
+| `python/tests/test_prediction.py` | Prediction report: `diagnose` masks against the rules, warning classes and texts, filtering, JSON/pickle, unknown categories |
 
 Line coverage (gcovr, all three C++ suites): 95 %; Python package (coverage.py): 97 %.
 Uncovered code consists mainly of `class_name()`/`write_params()` of individual
@@ -186,6 +187,23 @@ Warnings and errors are additionally written to stderr; set
 `print_warnings = false` to disable this. `request_stop()` ends training after the
 current iteration.
 
+### Prediction report
+
+`predict(X, &report)` additionally fills a `PredictionReport` (row indices,
+ascending):
+
+| Field | Meaning |
+|---|---|
+| `out_of_bounds` | A numeric feature lies outside the training input space (`input_space()`); NaN counts as outside |
+| `out_of_bounds_per_feature` | Number of such samples per column |
+| `unknown_category` | A categorical feature holds an unknown code |
+| `unmatched` | No rule matches; the default rule (currently: 0) predicts the sample |
+
+The categories are independent: a sample between two rules is unmatched although
+it lies inside the input space. `report.summary()` gives one line of text; with
+`print_warnings` (default) it is also written to stderr whenever it is not empty.
+`LoadedModel::predict` behaves the same.
+
 ### Loading a model and predicting
 
 ```cpp
@@ -289,6 +307,14 @@ model.pareto_front_      # SPEA2 only, otherwise None
   callback, DEBUG for a summary of the fit. An empty pool emits a
   `suprb_cpp.PopulationEmptyWarning`. `logger=` (logger objects from `suprb`) is
   still rejected; `history_` and `callback` replace it.
+- **Prediction warnings**: `predict` warns with `OutOfBoundsWarning` (numeric
+  feature outside `input_space_`, with counts per feature),
+  `UnknownCategoryWarning` and `DefaultRuleWarning` (no rule matches). All derive
+  from `suprb_cpp.PredictionWarning`, so e.g. inside `cross_validate`
+  `warnings.simplefilter("ignore", suprb_cpp.PredictionWarning)` silences them.
+  `model.diagnose(X)` returns which samples are affected (boolean masks
+  `out_of_bounds`, `unknown_category`, `unmatched` and the counts
+  `out_of_bounds_per_feature`).
 - **JSON**: `suprb_cpp.json.dump(model, "m.json")` / `suprb_cpp.json.load("m.json")`
   in the same format as `suprb.json`. Loaded models can only predict.
 - **Categorical features** (see [above](#categorical-features)):

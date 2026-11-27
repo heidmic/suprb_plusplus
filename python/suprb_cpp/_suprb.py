@@ -14,13 +14,32 @@ from sklearn.utils.validation import check_is_fitted, validate_data
 
 from . import _core
 
-__all__ = ["SupRB", "Rule", "Solution", "PopulationEmptyWarning", "to_spec"]
+__all__ = [
+    "SupRB", "Rule", "Solution", "PopulationEmptyWarning", "PredictionWarning", "OutOfBoundsWarning",
+    "UnknownCategoryWarning", "DefaultRuleWarning", "to_spec",
+]
 
 logger = logging.getLogger("suprb_cpp")
 
 
 class PopulationEmptyWarning(RuntimeWarning):
     """The rule pool is still empty after rule discovery (as ``suprb``'s warning)."""
+
+
+class PredictionWarning(UserWarning):
+    """Base class of the warnings ``predict`` issues about individual samples (see ``SupRB.diagnose``)."""
+
+
+class OutOfBoundsWarning(PredictionWarning):
+    """Some samples have a numeric feature outside the training input space (``input_space_``)."""
+
+
+class UnknownCategoryWarning(PredictionWarning):
+    """Some samples have a categorical code that is unknown to the model (see ``unknown_category``)."""
+
+
+class DefaultRuleWarning(PredictionWarning):
+    """Some samples are not matched by any rule and are predicted by the default rule."""
 
 
 # ============================================================================ fitted-state views
@@ -250,6 +269,13 @@ class SupRB(RegressorMixin, BaseEstimator):
     Events are also reported on the ``logging`` logger ``"suprb_cpp"`` (INFO:
     early stop / stop by callback, DEBUG: fit summary) and as
     ``PopulationEmptyWarning``.
+
+    ``predict`` warns about individual samples: ``OutOfBoundsWarning`` (a numeric
+    feature outside ``input_space_``), ``UnknownCategoryWarning`` and
+    ``DefaultRuleWarning`` (no rule matches; this can also happen inside the input
+    space). All derive from ``PredictionWarning``, so they can be filtered
+    together, e.g. ``warnings.simplefilter("ignore", suprb_cpp.PredictionWarning)``.
+    ``diagnose(X)`` returns which samples are affected.
     """
 
     def __init__(
@@ -491,7 +517,7 @@ class SupRB(RegressorMixin, BaseEstimator):
                 h["pool_size"][-1], h["rd_seconds"].sum(), h["sc_seconds"].sum(),
             )
 
-    def predict(self, X) -> np.ndarray:
+    def _validate_predict_X(self, X) -> np.ndarray:
         check_is_fitted(self)
         cat = self.categorical_features_
         if cat.size == 0:
@@ -503,9 +529,60 @@ class SupRB(RegressorMixin, BaseEstimator):
             num[cat] = False
             if np.isnan(X[:, num]).any():
                 raise ValueError("Input X contains NaN in a numeric (non-categorical) feature.")
+        return X
+
+    def predict(self, X) -> np.ndarray:
+        """Predict ``X``; warns about out-of-bounds, unknown-category and unmatched samples."""
+        X = self._validate_predict_X(X)
         if getattr(self, "is_error_", False):
             return np.zeros(X.shape[0])
-        return self.model_.predict(X)
+        pred, report = self.model_.predict(X, report=True)
+        self._warn_report(report, X.shape[0])
+        return pred
+
+    def diagnose(self, X) -> dict:
+        """Which samples of ``X`` ``predict`` would treat specially.
+
+        Returns
+        -------
+        dict with boolean masks of shape (n_samples,)
+            ``"out_of_bounds"`` (a numeric feature outside ``input_space_``),
+            ``"unknown_category"`` and ``"unmatched"`` (no rule matches, the
+            default rule predicts), plus ``"out_of_bounds_per_feature"``
+            (n_features,): number of samples outside the input space per feature.
+            The masks are independent: unmatched samples may lie inside the
+            input space, out-of-bounds samples may still be matched.
+        """
+        X = self._validate_predict_X(X)
+        n = X.shape[0]
+        masks = {k: np.zeros(n, dtype=bool) for k in ("out_of_bounds", "unknown_category", "unmatched")}
+        if getattr(self, "is_error_", False):  # graceful-exit model: nothing to match
+            masks["unmatched"][:] = True
+            masks["out_of_bounds_per_feature"] = np.zeros(X.shape[1], dtype=np.int64)
+            return masks
+        _, report = self.model_.predict(X, report=True)
+        for k in masks:
+            masks[k][report[k]] = True
+        masks["out_of_bounds_per_feature"] = report["out_of_bounds_per_feature"]
+        return masks
+
+    @staticmethod
+    def _warn_report(report, n):
+        def share(rows):
+            return f"{len(rows)} of {n} samples ({100.0 * len(rows) / n:.1f}%)"
+
+        oob = report["out_of_bounds"]
+        if len(oob):
+            per = report["out_of_bounds_per_feature"]
+            cols = ", ".join(f"{j}: {per[j]}" for j in np.flatnonzero(per))
+            warnings.warn(f"{share(oob)} are outside the training input space (per feature {{{cols}}}); "
+                          "see diagnose(X)", OutOfBoundsWarning, stacklevel=3)
+        if len(report["unknown_category"]):
+            warnings.warn(f"{share(report['unknown_category'])} have an unknown category; see diagnose(X)",
+                          UnknownCategoryWarning, stacklevel=3)
+        if len(report["unmatched"]):
+            warnings.warn(f"{share(report['unmatched'])} are not matched by any rule and are predicted by the "
+                          "default rule; see diagnose(X)", DefaultRuleWarning, stacklevel=3)
 
     # ------------------------------------------------------------------ fitted state
     def _rule(self, d) -> Rule:

@@ -634,7 +634,7 @@ LoadedModel load(const std::string& filename) {
     return load_from_string(ss.str());
 }
 
-Vector LoadedModel::predict(const Matrix& X) const {
+Vector LoadedModel::predict(const Matrix& X, PredictionReport* report) const {
     const size_t dims = !pool.empty() ? pool.front()->bounds.dims() : input_space.dims();
     if (dims != 0 && X.cols != dims)
         throw std::invalid_argument("LoadedModel::predict: X has " + std::to_string(X.cols) + " features, expected " +
@@ -642,7 +642,8 @@ Vector LoadedModel::predict(const Matrix& X) const {
     std::vector<const Rule*> sub;
     sub.reserve(pool.size());
     for (const auto& r : pool) sub.push_back(r.get());
-    return ErrorExperienceHeuristic(experience_weight)(X, sub, /*cache=*/false);
+    return predict_with_report(ErrorExperienceHeuristic(experience_weight), sub, X, input_space, schema.get(), report,
+                               print_warnings);
 }
 
 }  // namespace json

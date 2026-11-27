@@ -331,13 +331,21 @@ SchemaPtr SupRB::make_schema(const Matrix& X) const {
     return std::make_shared<const FeatureSchema>(X.cols, categorical_features, k, unknown_category);
 }
 
-Vector SupRB::predict(const Matrix& X) const {
+Vector SupRB::predict(const Matrix& X, PredictionReport* report) const {
     if (!is_fitted_) throw std::logic_error("SupRB::predict: model is not fitted");
     if (X.cols != n_features_in_)
         throw std::invalid_argument("SupRB::predict: X has " + std::to_string(X.cols) + " features, expected " +
                                     std::to_string(n_features_in_));
-    if (is_error_) return Vector(X.rows, 0.0);
-    return elitist_.predict(X, /*cache=*/false);
+    if (is_error_) {
+        // Graceful-exit model: no rules, every sample gets the default prediction 0.
+        if (report) {
+            check_inputs(X, *input_space_, schema_.get(), *report);
+            report->unmatched = rows_of(std::vector<uint8_t>(X.rows, 1));
+        }
+        return Vector(X.rows, 0.0);
+    }
+    return predict_with_report(*elitist_.mixing, elitist_.subpopulation(), X, *input_space_, schema_.get(), report,
+                               print_warnings);
 }
 
 Config SupRB::get_config() const {

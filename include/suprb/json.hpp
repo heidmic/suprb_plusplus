@@ -23,6 +23,7 @@
 
 #include "suprb/features.hpp"
 #include "suprb/matrix.hpp"
+#include "suprb/prediction.hpp"
 
 namespace suprb {
 
@@ -137,7 +138,8 @@ JsonValue dump(const SupRB& model, const std::string& filename, int indent = -1)
 /// Python implementation). It contains the elitist's rules and the mixing model.
 class LoadedModel {
 public:
-    Vector predict(const Matrix& X) const;
+    /// Same as SupRB::predict (including the optional report and stderr warning).
+    Vector predict(const Matrix& X, PredictionReport* report = nullptr) const;
 
     std::vector<std::shared_ptr<Rule>> pool;
     Bounds input_space;
@@ -147,6 +149,7 @@ public:
     JsonValue elitist_fitness;  // number (single-objective) or array (multi-objective)
     JsonValue config;
     double experience_weight = 1.0;
+    bool print_warnings = true;  // print predict() warnings on stderr
 };
 
 LoadedModel load(const std::string& filename);

@@ -19,6 +19,7 @@
 #include "suprb/json.hpp"
 #include "suprb/matrix.hpp"
 #include "suprb/ns.hpp"
+#include "suprb/prediction.hpp"
 #include "suprb/rule.hpp"
 #include "suprb/rule_discovery.hpp"
 #include "suprb/scaling.hpp"
@@ -71,7 +72,10 @@ public:
     /// stderr, `is_error()` becomes true and predict() returns zeros (mirrors the
     /// Python implementation's graceful exit). Set `rethrow_errors` to propagate.
     SupRB& fit(const Matrix& X, const Vector& y);
-    Vector predict(const Matrix& X) const;
+    /// Predict X. `report` (optional) receives the samples that were out of bounds,
+    /// had unknown categories or were not matched by any rule; with
+    /// `print_warnings` a one-line summary of them goes to stderr.
+    Vector predict(const Matrix& X, PredictionReport* report = nullptr) const;
 
     // ------------------------------------------------------------ parameters
     std::shared_ptr<rd::RuleDiscovery> rule_discovery;              // default: ES1xLambda
@@ -85,7 +89,7 @@ public:
     int early_stopping_patience = -1;      // only for single-objective SC
     double early_stopping_delta = 0.0;
     bool rethrow_errors = false;
-    bool print_warnings = true;  // print warnings/errors on stderr (they are always in messages())
+    bool print_warnings = true;  // print fit warnings/errors (always in messages()) and predict() warnings on stderr
 
     // ------------------------------------------------------------ categorical features
     /// Column indices of categorical features (codes 0..k-1 in X). Empty: all numeric.
