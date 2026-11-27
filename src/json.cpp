@@ -622,6 +622,10 @@ LoadedModel load_from_string(const std::string& text) {
     const std::string mix_key = "solution_composition__init__mixing__experience_weight";
     if (m.config.contains(mix_key) && m.config.at(mix_key).is_number())
         m.experience_weight = m.config.at(mix_key).as_double();
+    if (m.config.contains("oob_tolerance")) m.bounds_policy.tolerance = m.config.at("oob_tolerance").as_double();
+    if (m.config.contains("out_of_bounds"))
+        m.bounds_policy.mode = out_of_bounds_from_string(m.config.at("out_of_bounds").as_string());
+    m.bounds_policy.validate();
 
     auto input_space = std::make_shared<const Bounds>(m.input_space);
     if (doc.contains("feature_schema")) m.schema = schema_from_json(doc.at("feature_schema"), m.input_space.dims());
@@ -648,7 +652,7 @@ Vector LoadedModel::predict(const Matrix& X, PredictionReport* report) const {
     for (const auto& r : pool) sub.push_back(r.get());
     ErrorExperienceHeuristic mixing(experience_weight);
     mixing.default_rule = default_rule;
-    return predict_with_report(mixing, sub, X, input_space, schema.get(), report, print_warnings);
+    return predict_with_report(mixing, sub, X, input_space, schema.get(), bounds_policy, report, print_warnings);
 }
 
 }  // namespace json

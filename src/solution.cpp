@@ -27,6 +27,8 @@ Vector ErrorExperienceHeuristic::operator()(const Matrix& X, const std::vector<c
     Vector tau_sum(n, 0.0);
 
     if (cache) {
+        if (options.match || options.use_default)
+            throw std::logic_error("mixing(cache=true): match / use_default are not supported");
         for (const Rule* r : subpopulation) {
             if (r->n_samples != n) throw std::logic_error("mixing(cache=true): rule was fitted on different data");
             const double tau = (1.0 / r->error) * (r->experience * experience_weight);
@@ -41,10 +43,12 @@ Vector ErrorExperienceHeuristic::operator()(const Matrix& X, const std::vector<c
         for (size_t s = 0; s < subpopulation.size(); ++s)
             taus[s] = (1.0 / subpopulation[s]->error) * (subpopulation[s]->experience * experience_weight);
         for (size_t i = 0; i < n; ++i) {
+            if (options.use_default && (*options.use_default)[i]) continue;
             const double* x = X.row(i);
+            const double* xm = options.match ? options.match->row(i) : x;
             for (size_t s = 0; s < subpopulation.size(); ++s) {
                 const Rule* r = subpopulation[s];
-                if (!r->matches(x)) continue;
+                if (!r->matches(xm)) continue;
                 pred[i] += taus[s] * r->predict_row(x);
                 tau_sum[i] += taus[s];
             }

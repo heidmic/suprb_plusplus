@@ -169,6 +169,7 @@ def _check_int(name, value, minimum):
 
 _UNKNOWN_CATEGORY = ("dontcare", "nomatch")
 _DEFAULT_RULE = ("zero", "mean", "linear")
+_OUT_OF_BOUNDS = ("default", "clamp", "extrapolate")
 # Every rule stores a bitset and k one-hot coefficients per categorical feature.
 _MAX_CATEGORIES = 2**16
 
@@ -247,6 +248,20 @@ class SupRB(RegressorMixin, BaseEstimator):
         default rule is part of every solution: solution composition sees its
         predictions in the error, it does not count towards the complexity and
         it cannot be deselected (``default_rule_``).
+    oob_tolerance : float, default=0.005
+        Prediction (C++ extension): numeric inputs within ``oob_tolerance`` times
+        the feature's range of ``input_space_`` count as inside: they are matched
+        as if clamped to it, the local models are evaluated at the real value,
+        and they are not reported. ``0`` reproduces the reference (only
+        floating-point noise is absorbed).
+    out_of_bounds : {"default", "clamp", "extrapolate"}, default="default"
+        Prediction for samples further outside (C++ extension): ``"default"``
+        the default rule; ``"clamp"`` the prediction at the sample clamped to
+        ``input_space_`` (constant continuation); ``"extrapolate"`` the rules
+        matching the clamped sample, evaluated at the real sample. Such samples
+        are reported in all cases (``OutOfBoundsWarning``, ``diagnose``).
+        Both parameters are read at predict time and also apply after ``fit``
+        or loading.
 
     Attributes
     ----------
@@ -310,6 +325,8 @@ class SupRB(RegressorMixin, BaseEstimator):
         unknown_category: str = "dontcare",
         categorical_mutation=None,
         default_rule: str = "zero",
+        oob_tolerance: float = 0.005,
+        out_of_bounds: str = "default",
     ):
         self.rule_discovery = rule_discovery
         self.solution_composition = solution_composition
@@ -329,6 +346,8 @@ class SupRB(RegressorMixin, BaseEstimator):
         self.unknown_category = unknown_category
         self.categorical_mutation = categorical_mutation
         self.default_rule = default_rule
+        self.oob_tolerance = oob_tolerance
+        self.out_of_bounds = out_of_bounds
 
     # ------------------------------------------------------------------ sklearn tags
     def __sklearn_tags__(self):
@@ -446,7 +465,14 @@ class SupRB(RegressorMixin, BaseEstimator):
             unknown_category=self.unknown_category,
             categorical_mutation=to_spec(self.categorical_mutation),
             default_rule=self._check_choice("default_rule", self.default_rule, _DEFAULT_RULE),
+            **dict(zip(("oob_tolerance", "out_of_bounds"), self._bounds_policy())),
         )
+
+    def _bounds_policy(self):
+        tol = self.oob_tolerance
+        if isinstance(tol, bool) or not isinstance(tol, numbers.Real) or not np.isfinite(tol) or tol < 0:
+            raise ValueError(f"oob_tolerance must be a finite number >= 0, got {tol!r}")
+        return float(tol), self._check_choice("out_of_bounds", self.out_of_bounds, _OUT_OF_BOUNDS)
 
     @staticmethod
     def _check_choice(name, value, choices):
@@ -557,6 +583,7 @@ class SupRB(RegressorMixin, BaseEstimator):
         X = self._validate_predict_X(X)
         if getattr(self, "is_error_", False):
             return np.zeros(X.shape[0])
+        self.model_.set_bounds_policy(*self._bounds_policy())
         pred, report = self.model_.predict(X, report=True)
         self._warn_report(report, X.shape[0])
         return pred
@@ -567,7 +594,8 @@ class SupRB(RegressorMixin, BaseEstimator):
         Returns
         -------
         dict with boolean masks of shape (n_samples,)
-            ``"out_of_bounds"`` (a numeric feature outside ``input_space_``),
+            ``"out_of_bounds"`` (a numeric feature outside ``input_space_`` by
+            more than ``oob_tolerance``),
             ``"unknown_category"`` and ``"unmatched"`` (no rule matches, the
             default rule predicts), plus ``"out_of_bounds_per_feature"``
             (n_features,): number of samples outside the input space per feature.
@@ -581,6 +609,7 @@ class SupRB(RegressorMixin, BaseEstimator):
             masks["unmatched"][:] = True
             masks["out_of_bounds_per_feature"] = np.zeros(X.shape[1], dtype=np.int64)
             return masks
+        self.model_.set_bounds_policy(*self._bounds_policy())
         _, report = self.model_.predict(X, report=True)
         for k in masks:
             masks[k][report[k]] = True
@@ -596,7 +625,8 @@ class SupRB(RegressorMixin, BaseEstimator):
         if len(oob):
             per = report["out_of_bounds_per_feature"]
             cols = ", ".join(f"{j}: {per[j]}" for j in np.flatnonzero(per))
-            warnings.warn(f"{share(oob)} are outside the training input space (per feature {{{cols}}}); "
+            warnings.warn(f"{share(oob)} are outside the training input space by more than oob_tolerance "
+                          f"(per feature {{{cols}}}); "
                           "see diagnose(X)", OutOfBoundsWarning, stacklevel=3)
         if len(report["unknown_category"]):
             warnings.warn(f"{share(report['unknown_category'])} have an unknown category; see diagnose(X)",
@@ -663,8 +693,14 @@ class SupRB(RegressorMixin, BaseEstimator):
         return self.model_.step
 
     def to_json(self, indent: int | None = None) -> str:
-        """Model as JSON in the format of ``suprb.json.dump`` (Python can load it)."""
+        """Model as JSON in the format of ``suprb.json.dump`` (Python can load it).
+
+        A loaded model is returned as loaded: ``oob_tolerance`` / ``out_of_bounds``
+        changed afterwards are not written.
+        """
         check_is_fitted(self, "model_")
+        if not self.model_.is_loaded:
+            self.model_.set_bounds_policy(*self._bounds_policy())
         return self.model_.to_json(-1 if indent is None else indent)
 
     def _cleanup(self):

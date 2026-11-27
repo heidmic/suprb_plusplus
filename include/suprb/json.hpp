@@ -151,6 +151,7 @@ public:
     JsonValue elitist_fitness;  // number (single-objective) or array (multi-objective)
     JsonValue config;
     double experience_weight = 1.0;
+    BoundsPolicy bounds_policy;  // config "oob_tolerance" / "out_of_bounds", C++ defaults if absent
     bool print_warnings = true;  // print predict() warnings on stderr
 };
 

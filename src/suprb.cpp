@@ -112,6 +112,7 @@ SupRB& SupRB::fit(const Matrix& X, const Vector& y) {
     if (X.rows != y.size()) throw std::invalid_argument("SupRB::fit: X and y have inconsistent numbers of samples");
     if (X.rows > std::numeric_limits<uint32_t>::max())
         throw std::invalid_argument("SupRB::fit: too many samples (match sets use 32-bit indices)");
+    bounds_policy().validate();  // fail early rather than at the first predict()
 
     // Graceful-exit state (mirrors the Python placeholder elitist).
     early_stopping_counter_ = 0;
@@ -355,13 +356,13 @@ Vector SupRB::predict(const Matrix& X, PredictionReport* report) const {
     if (is_error_) {
         // Graceful-exit model: no rules, every sample gets the default prediction 0.
         if (report) {
-            check_inputs(X, *input_space_, schema_.get(), *report);
+            check_inputs(X, *input_space_, schema_.get(), *report, bounds_policy().tolerance);
             report->unmatched = rows_of(std::vector<uint8_t>(X.rows, 1));
         }
         return Vector(X.rows, 0.0);
     }
-    return predict_with_report(*elitist_.mixing, elitist_.subpopulation(), X, *input_space_, schema_.get(), report,
-                               print_warnings);
+    return predict_with_report(*elitist_.mixing, elitist_.subpopulation(), X, *input_space_, schema_.get(),
+                               bounds_policy(), report, print_warnings);
 }
 
 Config SupRB::get_config() const {
@@ -370,6 +371,10 @@ Config SupRB::get_config() const {
     // Python reference can still read the configuration of default models.
     if (default_rule != DefaultRule::Zero) cfg.add("default_rule", to_string(default_rule));
     cfg.add("early_stopping_delta", early_stopping_delta);
+    // Like default_rule: only when not the C++ defaults (the loader falls back to them).
+    const BoundsPolicy bp;
+    if (oob_tolerance != bp.tolerance) cfg.add("oob_tolerance", oob_tolerance);
+    if (out_of_bounds != bp.mode) cfg.add("out_of_bounds", to_string(out_of_bounds));
     cfg.add("early_stopping_patience", early_stopping_patience);
     // The C++ port always uses OrderedBound. Exporting it explicitly (instead of
     // Python's default None) is also what suprb.json.load() needs to restore rules.

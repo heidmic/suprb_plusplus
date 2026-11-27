@@ -632,13 +632,15 @@ public:
           size_t n_initial_rules, size_t n_rules, std::optional<uint64_t> random_state, int verbose, int n_jobs,
           int early_stopping_patience, double early_stopping_delta, std::vector<size_t> categorical_features,
           std::vector<uint32_t> categorical_cardinalities, const std::string& unknown_category,
-          py::object categorical_mutation, const std::string& default_rule) {
+          py::object categorical_mutation, const std::string& default_rule, double oob_tolerance,
+          const std::string& out_of_bounds) {
         est_ = std::make_unique<SupRB>();
         try {
             est_->default_rule = default_rule_from_string(default_rule);
         } catch (const std::invalid_argument& e) {
             throw ConfigError(e.what());
         }
+        set_bounds_policy(oob_tolerance, out_of_bounds);
         est_->categorical_features = std::move(categorical_features);
         est_->categorical_cardinalities = std::move(categorical_cardinalities);
         try {
@@ -712,6 +714,32 @@ public:
             throw py::error_already_set();  // the KeyboardInterrupt set by PyErr_CheckSignals
         }
         est_->on_iteration = nullptr;
+    }
+
+    /// oob_tolerance / out_of_bounds of the estimator (fitted or loaded). Used at
+    /// predict time, so the Python layer passes its current parameters before
+    /// each predict(); unchanged values are not written (concurrent predicts).
+    void set_bounds_policy(double tolerance, const std::string& mode) {
+        BoundsPolicy p;
+        try {
+            p = {tolerance, out_of_bounds_from_string(mode)};
+            p.validate();
+        } catch (const std::invalid_argument& e) {
+            throw ConfigError(e.what());
+        }
+        const BoundsPolicy cur = bounds_policy();
+        if (cur.tolerance == p.tolerance && cur.mode == p.mode) return;
+        if (loaded_) {
+            loaded_->bounds_policy = p;
+        } else {
+            est_->oob_tolerance = p.tolerance;
+            est_->out_of_bounds = p.mode;
+        }
+    }
+    BoundsPolicy bounds_policy() const { return loaded_ ? loaded_->bounds_policy : est_->bounds_policy(); }
+    py::tuple bounds_policy_tuple() const {
+        const BoundsPolicy p = bounds_policy();
+        return py::make_tuple(p.tolerance, to_string(p.mode));
     }
 
     /// Predictions; with `report`, a tuple (predictions, dict) where the dict holds
@@ -858,14 +886,15 @@ PYBIND11_MODULE(_core, m) {
     py::class_<Model>(m, "Model")
         .def(py::init<py::object, py::object, py::object, size_t, size_t, size_t, std::optional<uint64_t>, int, int,
                       int, double, std::vector<size_t>, std::vector<uint32_t>, const std::string&, py::object,
-                      const std::string&>(),
+                      const std::string&, double, const std::string&>(),
              py::arg("rule_discovery"), py::arg("solution_composition"), py::arg("matching_type"), py::arg("n_iter"),
              py::arg("n_initial_rules"), py::arg("n_rules"), py::arg("random_state"), py::arg("verbose"),
              py::arg("n_jobs"), py::arg("early_stopping_patience"), py::arg("early_stopping_delta"),
              py::arg("categorical_features") = std::vector<size_t>{},
              py::arg("categorical_cardinalities") = std::vector<uint32_t>{},
              py::arg("unknown_category") = "dontcare", py::arg("categorical_mutation") = py::none(),
-             py::arg("default_rule") = "zero")
+             py::arg("default_rule") = "zero", py::arg("oob_tolerance") = BoundsPolicy{}.tolerance,
+             py::arg("out_of_bounds") = "default")
         .def_static("from_json", &Model::from_json, py::arg("text"))
         .def("fit", &Model::fit, py::arg("X"), py::arg("y"), py::arg("callback") = py::none())
         .def("history", &Model::history)
@@ -879,6 +908,8 @@ PYBIND11_MODULE(_core, m) {
         .def("pool", &Model::pool)
         .def("elitist", &Model::elitist)
         .def("default_rule", &Model::default_rule)
+        .def("set_bounds_policy", &Model::set_bounds_policy, py::arg("oob_tolerance"), py::arg("out_of_bounds"))
+        .def("bounds_policy", &Model::bounds_policy_tuple)
         .def("pareto_front", &Model::pareto_front)
         .def("input_space", &Model::input_space)
         .def("schema", &Model::schema)

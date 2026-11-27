@@ -22,6 +22,11 @@ struct MixingOptions {
     /// Out: 1 per row with at least one contributing rule, 0 per row that fell
     /// back to the default prediction.
     std::vector<uint8_t>* matched = nullptr;
+    /// Rows to match instead of the rows of X (e.g. clamped to the input space);
+    /// the local models are still evaluated on X. Not with `cache`.
+    const Matrix* match = nullptr;
+    /// Rows with a 1 skip matching and go straight to the default rule. Not with `cache`.
+    const std::vector<uint8_t>* use_default = nullptr;
 };
 
 struct MixingModel : Component {

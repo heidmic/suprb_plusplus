@@ -59,13 +59,13 @@ to stderr.
 
 | Suite | Contents |
 |---|---|
-| `tests/test_suprb.cpp` | End-to-end ES/NS × GA/SPEA2, reproducibility, `n_jobs` independence, JSON round trip, Python fixture, SC helper functions, early stopping, prediction report, default rule (variants, SC error, JSON) |
+| `tests/test_suprb.cpp` | End-to-end ES/NS × GA/SPEA2, reproducibility, `n_jobs` independence, JSON round trip, Python fixture, SC helper functions, early stopping, prediction report, default rule (variants, SC error, JSON), out-of-bounds tolerance and policies |
 | `tests/test_categorical.cpp` | Categorical features: schema, matching, volume, one-hot ridge against an explicit design matrix, mutation/crossover, reproducibility/`n_jobs`, unknown categories, validation, JSON round trip and error cases, benefit over ordinal codes |
 | `tests/test_components.cpp` | Semantics of every RD operator (mutation, init, origin, selection, acceptance, constraints, crossover), novelty search types/archives/computations, all RD configurations as smoke tests, errors in worker threads, input validation, console output per `verbose` level, ridge fallback for singular systems, JSON parser/formatting/error cases, history/messages/`request_stop` |
 | `python/tests/test_sklearn.py` | sklearn protocol, Pipeline/CV/GridSearch, pickle, threads, KeyboardInterrupt, Python interop |
 | `python/tests/test_categorical.py` | Categorical features via Python: rule views against the model (including unknown codes), specification by index/mask/name, cardinalities, `dontcare`/`nomatch`, NaN handling, parameter validation, both mutation operators and the default, JSON/pickle/`cleanup`, pipeline with `OrdinalEncoder` + `GridSearchCV` |
 | `python/tests/test_behaviour.py` | Early stopping (termination, message, ignored for MO), `verbose` levels, parameter validation, NotFitted, rule views, JSON edge cases, `history_` (consistency with the fitted state, independently recomputed coverage, MO, pickle/JSON), callback (stop, exceptions, clone), logging/warnings |
-| `python/tests/test_prediction.py` | Prediction report: `diagnose` masks against the rules, warning classes and texts, filtering, JSON/pickle, unknown categories; default rule: predictions, SC error, Ridge reference, JSON, training message, validation |
+| `python/tests/test_prediction.py` | Prediction report: `diagnose` masks against the rules, warning classes and texts, filtering, JSON/pickle, unknown categories; default rule: predictions, SC error, Ridge reference, JSON, training message, validation; `oob_tolerance` / `out_of_bounds` |
 
 Line coverage (gcovr, all three C++ suites): 95 %; Python package (coverage.py): 97 %.
 Uncovered code consists mainly of `class_name()`/`write_params()` of individual
@@ -145,6 +145,32 @@ linear rule that SC can select or drop, add it to the pool instead.
 `default_rule_model()` returns the fitted rule. After `fit`, an Info message
 reports how many training samples the elitist leaves to the default rule.
 
+### Inputs outside the input space
+
+Rules are clipped to the training input space `[lo, hi]` (`input_space()`), so
+without further measures a test sample just outside it is never matched.
+`predict` therefore distinguishes two cases per numeric feature:
+
+- **Near** — within `oob_tolerance * (hi - lo)` (default `0.005`, i.e. 0.5 % of
+  the feature's range, plus a few ulps for floating-point noise): the sample is
+  matched as if clamped to `[lo, hi]`, the local models are evaluated at the
+  real value, and it is *not* reported. The tolerance is relative to the range,
+  not to the sample density, so it does not shrink with large or very
+  nonuniform training sets.
+- **Far** — further outside (or NaN): the sample is reported as out of bounds
+  and treated according to `out_of_bounds`:
+
+| `OutOfBounds` | Prediction |
+|---|---|
+| `Default` (default) | The default rule (no rule is matched) |
+| `Clamp` | Prediction at the sample clamped to `[lo, hi]`: constant continuation |
+| `Extrapolate` | The rules matching the clamped sample, evaluated at the real sample (linear extrapolation) |
+
+Both parameters only affect `predict` and may be changed after `fit`;
+`SupRB::bounds_policy()` returns them as a `BoundsPolicy`. Categorical features
+are not affected (see `unknown_category`). `oob_tolerance = 0` reproduces the
+Python reference.
+
 ### Categorical features
 
 Categorical columns contain integer codes `0..k-1` (e.g. from
@@ -214,10 +240,10 @@ ascending):
 
 | Field | Meaning |
 |---|---|
-| `out_of_bounds` | A numeric feature lies outside the training input space (`input_space()`); NaN counts as outside |
+| `out_of_bounds` | A numeric feature lies outside the training input space (`input_space()`) by more than `oob_tolerance`; NaN counts as outside |
 | `out_of_bounds_per_feature` | Number of such samples per column |
 | `unknown_category` | A categorical feature holds an unknown code |
-| `unmatched` | No rule matches; the default rule (currently: 0) predicts the sample |
+| `unmatched` | No rule matches; the default rule predicts the sample |
 
 The categories are independent: a sample between two rules is unmatched although
 it lies inside the input space. `report.summary()` gives one line of text; with
@@ -328,7 +354,8 @@ model.pareto_front_      # SPEA2 only, otherwise None
   `suprb_cpp.PopulationEmptyWarning`. `logger=` (logger objects from `suprb`) is
   still rejected; `history_` and `callback` replace it.
 - **Prediction warnings**: `predict` warns with `OutOfBoundsWarning` (numeric
-  feature outside `input_space_`, with counts per feature),
+  feature outside `input_space_` by more than `oob_tolerance`, with counts per
+  feature),
   `UnknownCategoryWarning` and `DefaultRuleWarning` (no rule matches). All derive
   from `suprb_cpp.PredictionWarning`, so e.g. inside `cross_validate`
   `warnings.simplefilter("ignore", suprb_cpp.PredictionWarning)` silences them.
@@ -339,6 +366,9 @@ model.pareto_front_      # SPEA2 only, otherwise None
   in the same format as `suprb.json`. Loaded models can only predict.
 - **Default rule**: `SupRB(default_rule="zero" | "mean" | "linear")`, see
   [above](#default-rule); the fitted rule is `default_rule_` (a `Rule`).
+- **Out-of-bounds inputs**: `SupRB(oob_tolerance=0.005, out_of_bounds="default"
+  | "clamp" | "extrapolate")`, see [above](#inputs-outside-the-input-space).
+  Read at predict time, so `set_params` after `fit` (or after loading) works.
 - **Categorical features** (see [above](#categorical-features)):
   ```python
   from sklearn.compose import ColumnTransformer
@@ -407,7 +437,11 @@ and GA; `--spea2` and `--ns` select the alternatives.
   only the elitist's rules are stored. A non-zero default rule adds the config
   entry `default_rule` and a top-level `default_rule` (stored like a pool rule);
   with `Zero` the file stays in the reference format. Files without the entry
-  load with the zero default.
+  load with the zero default. Likewise `oob_tolerance` / `out_of_bounds` are
+  only written when they differ from the C++ defaults; files without them
+  (including Python reference files) load with the C++ defaults, i.e. with
+  the 0.5 % tolerance. For reference-identical predictions set
+  `LoadedModel::bounds_policy.tolerance = 0` (Python: `oob_tolerance=0`).
 - **Verified in both directions**: Models trained in C++ load in Python and
   vice versa. Predictions agree up to floating-point rounding
   (max. deviation 6.7e-16 C++→Python, 8.9e-16 Python→C++). The fixture is located in

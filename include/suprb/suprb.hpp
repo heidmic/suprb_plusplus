@@ -92,6 +92,12 @@ public:
     /// the solution error, but not the complexity) and in predict(). It is part
     /// of every solution and cannot be deselected.
     DefaultRule default_rule = DefaultRule::Zero;
+    /// predict(): numeric inputs within oob_tolerance * (feature range) of the
+    /// training input space count as inside (matched clamped, evaluated as is);
+    /// samples further outside are reported and treated according to
+    /// out_of_bounds (see BoundsPolicy). Both are used at predict time only.
+    double oob_tolerance = 0.005;
+    OutOfBounds out_of_bounds = OutOfBounds::Default;
     bool rethrow_errors = false;
     bool print_warnings = true;  // print fit warnings/errors (always in messages()) and predict() warnings on stderr
 
@@ -125,6 +131,7 @@ public:
     const SchemaPtr& schema() const { return schema_; }
     /// The fitted default rule (see `default_rule`; null before fit).
     const Rule* default_rule_model() const { return default_rule_.get(); }
+    BoundsPolicy bounds_policy() const { return {oob_tolerance, out_of_bounds}; }
     const std::vector<IterationRecord>& history() const { return history_; }
     const std::vector<FitMessage>& messages() const { return messages_; }
     /// Rules accepted by the initial rule discovery (n_initial_rules requested).

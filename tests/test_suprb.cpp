@@ -293,24 +293,26 @@ void test_prediction_report(const Matrix& X, const Vector& y) {
     Matrix Xq(203, 1);
     for (size_t i = 0; i < 200; ++i) Xq(i, 0) = lo + (hi - lo) * static_cast<double>(i) / 199.0;
     Xq(200, 0) = hi + 0.5;
-    Xq(201, 0) = lo - 1e-9;
+    Xq(201, 0) = lo - 1e-9;  // within the default tolerance: not reported, matched clamped
     Xq(202, 0) = std::nan("");
     PredictionReport rep;
     const Vector p = m.predict(Xq, &rep);
 
     CHECK(rep.n_samples == Xq.rows);
-    CHECK((rep.out_of_bounds == std::vector<uint32_t>{200, 201, 202}));
-    CHECK(rep.out_of_bounds_per_feature == std::vector<size_t>{3});
+    CHECK((rep.out_of_bounds == std::vector<uint32_t>{200, 202}));
+    CHECK(rep.out_of_bounds_per_feature == std::vector<size_t>{2});
     CHECK(rep.unknown_category.empty());
     std::vector<uint32_t> expected;
     for (size_t i = 0; i < Xq.rows; ++i) {
         bool any = false;
-        for (const Rule* r : rules) any |= r->matches(Xq.row(i));
-        if (!any) expected.push_back(static_cast<uint32_t>(i));
+        double x = Xq(i, 0);
+        if (i == 201) x = lo;  // clamped for matching
+        for (const Rule* r : rules) any |= r->matches(&x);
+        if (i == 200 || i == 202 || !any) expected.push_back(static_cast<uint32_t>(i));
     }
     CHECK(rep.unmatched == expected);
     for (uint32_t i : rep.unmatched) CHECK(p[i] == 0.0);
-    CHECK(rep.summary().find("3 of 203 samples (1.5%) are outside the training input space") != std::string::npos);
+    CHECK(rep.summary().find("2 of 203 samples (1.0%) are outside the training input space") != std::string::npos);
 
     // Without a report the predictions are the same.
     CHECK(m.predict(Xq) == p);
@@ -413,6 +415,79 @@ std::vector<std::vector<double>> read_csv_rows(const std::string& path) {
 
 /// A model fitted and dumped by the Python reference (suprb.json.dump) must be
 /// loadable here and must reproduce Python's predictions to machine precision.
+/// oob_tolerance / out_of_bounds: near samples are matched clamped, far samples
+/// follow the policy; all three policies survive a JSON round trip.
+void test_out_of_bounds(const Matrix& X, const Vector& y) {
+    SupRB m = make_model(false, false, 31, 1);
+    m.n_iter = 5;
+    m.default_rule = DefaultRule::Mean;
+    m.print_warnings = false;
+    m.fit(X, y);
+    const double lo = m.input_space().lower[0], hi = m.input_space().upper[0], range = hi - lo;
+    const double mean = m.default_rule_model()->model.intercept;
+    const auto rules = m.elitist().subpopulation();
+    // Mixing of the rules that match x_match, evaluated at x_eval (default rule if none).
+    auto mix = [&](double x_match, double x_eval) {
+        double num = 0.0, den = 0.0;
+        for (const Rule* r : rules) {
+            if (!r->matches(&x_match)) continue;
+            const double tau = r->experience / r->error;
+            num += tau * r->predict_row(&x_eval);
+            den += tau;
+        }
+        return den > 0.0 ? num / den : mean;
+    };
+    Matrix Xq(4, 1);
+    Xq(0, 0) = hi + 0.004 * range;  // near: within the default tolerance (0.5%)
+    Xq(1, 0) = lo - 0.004 * range;
+    Xq(2, 0) = hi + 0.5 * range;    // far
+    Xq(3, 0) = lo - 0.5 * range;
+    const double near_hi = mix(hi, Xq(0, 0)), near_lo = mix(lo, Xq(1, 0));
+    auto close = [](double a, double b) { return std::abs(a - b) <= 1e-12 * std::max(1.0, std::abs(b)); };
+
+    for (OutOfBounds mode : {OutOfBounds::Default, OutOfBounds::Clamp, OutOfBounds::Extrapolate}) {
+        m.out_of_bounds = mode;
+        PredictionReport rep;
+        const Vector p = m.predict(Xq, &rep);
+        CHECK((rep.out_of_bounds == std::vector<uint32_t>{2, 3}));
+        CHECK(close(p[0], near_hi) && close(p[1], near_lo));
+        double far_hi = mean, far_lo = mean;  // Default
+        if (mode == OutOfBounds::Clamp) far_hi = mix(hi, hi), far_lo = mix(lo, lo);
+        if (mode == OutOfBounds::Extrapolate) far_hi = mix(hi, Xq(2, 0)), far_lo = mix(lo, Xq(3, 0));
+        CHECK(close(p[2], far_hi) && close(p[3], far_lo));
+
+        const auto loaded = json::load_from_string(json::dump(m, "").dump());
+        CHECK(loaded.bounds_policy.mode == mode && loaded.bounds_policy.tolerance == m.oob_tolerance);
+        const Vector pl = loaded.predict(Xq);
+        for (size_t i = 0; i < Xq.rows; ++i) CHECK(close(pl[i], p[i]));
+    }
+
+    // tolerance 0: the near samples are out of bounds as well (unmatched with Default)
+    m.out_of_bounds = OutOfBounds::Default;
+    m.oob_tolerance = 0.0;
+    PredictionReport rep;
+    const Vector p = m.predict(Xq, &rep);
+    CHECK((rep.out_of_bounds == std::vector<uint32_t>{0, 1, 2, 3}));
+    CHECK((rep.unmatched == std::vector<uint32_t>{0, 1, 2, 3}));
+    for (double v : p) CHECK(v == mean);
+    // ... but floating-point noise at the boundary is still absorbed
+    Matrix Xb(1, 1);
+    Xb(0, 0) = std::nextafter(hi, 2 * std::abs(hi) + 1.0);
+    m.predict(Xb, &rep);
+    CHECK(rep.out_of_bounds.empty());
+    // non-default settings are written to the config; invalid tolerances are rejected
+    m.oob_tolerance = 0.01;
+    const JsonValue doc = json::dump(m, "");
+    CHECK(doc.at("config").contains("oob_tolerance") && !doc.at("config").contains("out_of_bounds"));
+    m.oob_tolerance = -0.1;
+    bool threw = false;
+    try { m.predict(Xq); } catch (const std::invalid_argument&) { threw = true; }
+    CHECK(threw);
+    threw = false;
+    try { m.fit(X, y); } catch (const std::invalid_argument&) { threw = true; }
+    CHECK(threw);
+}
+
 void test_python_interop() {
     const std::string dir = SUPRB_TEST_DATA_DIR;
     const auto Xrows = read_csv_rows(dir + "/python_X.csv");
@@ -422,7 +497,9 @@ void test_python_interop() {
         std::cerr << "python fixture not found in " << dir << "\n";
         return;
     }
-    const auto model = json::load(dir + "/python_model.json");
+    auto model = json::load(dir + "/python_model.json");
+    // Some fixture rows lie slightly outside the input space; the reference never matches them.
+    model.bounds_policy.tolerance = 0.0;
     const Vector pred = model.predict(Matrix::from_rows(Xrows));
     double maxdiff = 0;
     for (size_t i = 0; i < pred.size(); ++i) maxdiff = std::max(maxdiff, std::abs(pred[i] - prow[i][0]));
@@ -446,6 +523,7 @@ int main() {
     test_edge_cases(X, y);
     test_prediction_report(X, y);
     test_default_rule(X, y);
+    test_out_of_bounds(X, y);
     test_python_interop();
 
     if (failures) {
