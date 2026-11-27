@@ -14,6 +14,8 @@ import tempfile
 
 import numpy as np
 from sklearn.model_selection import cross_validate, train_test_split
+from sklearn.compose import TransformedTargetRegressor
+from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import MinMaxScaler, StandardScaler
 from sklearn.utils import check_random_state, shuffle
 
@@ -22,7 +24,7 @@ from suprb_cpp import SupRB
 from suprb_cpp.optimizer.rule.es import ES1xLambda
 from suprb_cpp.optimizer.solution.ga import GeneticAlgorithm
 
-QUICK = os.environ.get("SUPRB_EXAMPLES_QUICK") == "0"
+QUICK = os.environ.get("SUPRB_EXAMPLES_QUICK") == "1"
 # Short rule discovery for quick runs; delay must stay below n_iter.
 QUICK_ES = dict(n_iter=100, delay=10) if QUICK else {}
 
@@ -48,7 +50,7 @@ def make_model(random_state):
 
 
 def print_rules(model):
-    """Print the rules of the elitist solution (intervals are in scaled input space)."""
+    """Print the rules of the elitist solution (bounds and linear models are in the scaled space)."""
     rules = [r for r, used in zip(model.pool_, model.elitist_.genome) if used]
     print(f"\nElitist uses {len(rules)} of {len(model.pool_)} rules:")
     for r in sorted(rules, key=lambda r: r.bounds[0, 0]):
@@ -60,26 +62,40 @@ def print_rules(model):
 if __name__ == "__main__":
     random_state = 42
     X, y = load_higdon_gramacy_lee(noise=0.1, random_state=random_state)
-    X = MinMaxScaler(feature_range=(-1, 1)).fit_transform(X)
-    y = StandardScaler().fit_transform(y.reshape(-1, 1)).ravel()
     X_train, X_test, y_train, y_test = train_test_split(X, y, random_state=random_state)
 
+    # SupRB expects inputs min-max scaled to [-1, 1] and a standardised target.
+    # The scalers are part of the estimator, so they are fitted on training data
+    # only (per fold during cross-validation) and predictions come back in the
+    # original units of y.
+    def make_scaled_model():
+        return make_pipeline(
+            MinMaxScaler(feature_range=(-1, 1)),
+            TransformedTargetRegressor(regressor=make_model(random_state), transformer=StandardScaler()),
+        )
+
     # 1) Cross-validation on the training data, as in the reference example.
-    scores = cross_validate(make_model(random_state), X_train, y_train, cv=4,
+    scores = cross_validate(make_scaled_model(), X_train, y_train, cv=4,
                             scoring=["r2", "neg_mean_squared_error"])
     print("Cross-validation (4 folds):")
     print(f"  R^2: {scores['test_r2'].mean():.3f} +- {scores['test_r2'].std():.3f}")
     print(f"  MSE: {-scores['test_neg_mean_squared_error'].mean():.4f}")
 
     # 2) Final model on all training data, evaluated on the held-out test set.
-    model = make_model(random_state).fit(X_train, y_train)
-    print(f"\nTest R^2: {model.score(X_test, y_test):.3f}  (stopped: {model.stop_reason_})")
+    pipe = make_scaled_model().fit(X_train, y_train)
+    x_scaler, target = pipe[0], pipe[-1]
+    model = target.regressor_  # the fitted SupRB, working in scaled space
+    print(f"\nTest R^2: {pipe.score(X_test, y_test):.3f}  (stopped: {model.stop_reason_})")
     print_rules(model)
 
-    # 3) JSON round trip; the file can also be read by the C++ library.
+    # 3) JSON round trip of the SupRB part; the file can also be read by the C++
+    #    library and expects scaled inputs (scale X and un-scale y around it).
+    X_test_scaled = x_scaler.transform(X_test)
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "model.json")
         suprb_cpp.json.dump(model, path)
         loaded = suprb_cpp.json.load(path)
-    assert np.allclose(loaded.predict(X_test), model.predict(X_test))
+    assert np.allclose(loaded.predict(X_test_scaled), model.predict(X_test_scaled))
+    y_pred = target.transformer_.inverse_transform(loaded.predict(X_test_scaled).reshape(-1, 1)).ravel()
+    assert np.allclose(y_pred, pipe.predict(X_test))
     print("\nJSON round trip: predictions identical.")
