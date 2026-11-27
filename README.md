@@ -324,7 +324,7 @@ model.pareto_front_      # SPEA2 only, otherwise None
 
 ```sh
 python examples/basic_regression.py   # fit, cross-validate, print rules, JSON round trip
-python examples/compare_sklearn.py    # RMSE vs. scikit-learn regressors on examples/ccpp.csv
+python examples/compare_sklearn.py    # RMSE vs. scikit-learn regressors on examples/concrete.csv
 ```
 
 Both are adapted from the examples of the Python reference implementation
