@@ -33,24 +33,39 @@ struct MixingModel : Component {
     /// Prediction of the given subpopulation. With `cache`, X must be the
     /// training data the rules were fitted on (uses their stored match sets and
     /// predictions), otherwise matching and local models are evaluated anew.
+    /// Regression only.
     virtual Vector operator()(const Matrix& X, const std::vector<const Rule*>& subpopulation, bool cache,
                               const MixingOptions& options = {}) const = 0;
+    /// Classification: mixed class probabilities (n_samples x task.n_classes);
+    /// arguments as for operator().
+    virtual Matrix predict_proba(const Matrix& X, const std::vector<const Rule*>& subpopulation, bool cache,
+                                 const MixingOptions& options = {}) const = 0;
 
     /// Predicts the rows no selected rule matches (null: 0). Set by SupRB::fit
     /// (like SolutionFitness::max_genome_length); with `cache`, it must have been
     /// fitted on the same training data (see make_default_rule).
     std::shared_ptr<const Rule> default_rule;
+    /// Set by SupRB::fit like default_rule (classification: resolved n_classes).
+    Task task;
 };
 
 /// Weighted average of the matching rules' predictions with weights
 /// tau = experience * experience_weight / error (inverse-variance–like heuristic).
+/// Classification mixes the rules' class frequencies with the same weights.
 struct ErrorExperienceHeuristic : MixingModel {
     explicit ErrorExperienceHeuristic(double experience_weight = 1.0) : experience_weight(experience_weight) {}
     Vector operator()(const Matrix& X, const std::vector<const Rule*>& subpopulation, bool cache,
                       const MixingOptions& options = {}) const override;
+    Matrix predict_proba(const Matrix& X, const std::vector<const Rule*>& subpopulation, bool cache,
+                         const MixingOptions& options = {}) const override;
     std::string class_name() const override { return "suprb.solution.mixing_model.ErrorExperienceHeuristic"; }
     void write_params(Config& cfg, const std::string& prefix) const override;
     double experience_weight;
+
+private:
+    template <class Add>
+    Vector accumulate(const Matrix& X, const std::vector<const Rule*>& subpopulation, bool cache,
+                      const MixingOptions& options, Add&& add) const;
 };
 
 // ---------------------------------------------------------------- solution fitness
@@ -112,8 +127,11 @@ public:
 
     /// Evaluates the solution on the training data (uses cached rule predictions).
     Solution& fit(const Matrix& X, const Vector& y);
-    /// Mixture-of-experts prediction of the selected rules (`matched`: see MixingOptions).
+    /// Mixture-of-experts prediction of the selected rules (`matched`: see MixingOptions);
+    /// classification: the class codes (argmax of predict_proba).
     Vector predict(const Matrix& X, bool cache = false, std::vector<uint8_t>* matched = nullptr) const;
+    /// Classification: mixed class probabilities.
+    Matrix predict_proba(const Matrix& X, bool cache = false, std::vector<uint8_t>* matched = nullptr) const;
     std::vector<const Rule*> subpopulation() const;
 
     /// Copy with a different genome; fitted state is reset (Python: clone(genome=...)).

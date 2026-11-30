@@ -24,6 +24,8 @@ from ._suprb import (
     Rule,
     Solution,
     SupRB,
+    SupRBClassifier,
+    SupRBRegressor,
     UnknownCategoryWarning,
     to_spec,
 )
@@ -77,5 +79,5 @@ def available_components() -> list[str]:
     return list(_core.available_components())
 
 
-__all__ = ["SupRB", "Rule", "Solution", "PopulationEmptyWarning", "PredictionWarning", "OutOfBoundsWarning",
+__all__ = ["SupRB", "SupRBRegressor", "SupRBClassifier", "Rule", "Solution", "PopulationEmptyWarning", "PredictionWarning", "OutOfBoundsWarning",
            "UnknownCategoryWarning", "DefaultRuleWarning", "Component", "available_components", "to_spec", "json", "__version__"]

@@ -9,7 +9,9 @@
 //     "pool":    [ { "error_", "experience_", "match": {"bounds": "<json string>"},
 //                    "is_fitted_", "model": {"coef_": "<json string>", "intercept_"} }, ... ],
 //     "input_space": "<json string>",
-//     "default_rule": { rule as in "pool" }   (only if config "default_rule" is not "zero") }
+//     "default_rule": { rule as in "pool" }   (only if config "default_rule" is not "zero"),
+//     "task": { "type": "classification", "n_classes": int }   (only for classification;
+//              the rules' "model" is then {"class_proba_": "<json string>"}) }
 //
 // As in Python, nested arrays are stored as JSON *strings* and the pool only
 // contains the rules of the elitist (Python performs `_cleanup()` before dumping).
@@ -25,6 +27,7 @@
 #include "suprb/features.hpp"
 #include "suprb/matrix.hpp"
 #include "suprb/prediction.hpp"
+#include "suprb/task.hpp"
 
 namespace suprb {
 
@@ -140,7 +143,10 @@ JsonValue dump(const SupRB& model, const std::string& filename, int indent = -1)
 class LoadedModel {
 public:
     /// Same as SupRB::predict (including the optional report and stderr warning).
+    /// Classification: the class codes.
     Vector predict(const Matrix& X, PredictionReport* report = nullptr) const;
+    /// Classification only: class probabilities.
+    Matrix predict_proba(const Matrix& X, PredictionReport* report = nullptr) const;
 
     std::vector<std::shared_ptr<Rule>> pool;
     std::shared_ptr<const Rule> default_rule;  // null (prediction 0) if the file has none
@@ -153,6 +159,10 @@ public:
     double experience_weight = 1.0;
     BoundsPolicy bounds_policy;  // config "oob_tolerance" / "out_of_bounds", C++ defaults if absent
     bool print_warnings = true;  // print predict() warnings on stderr
+    Task task;                   // top-level "task"; regression if absent
+
+private:
+    Vector predict_impl(const Matrix& X, PredictionReport* report, Matrix* proba) const;
 };
 
 LoadedModel load(const std::string& filename);

@@ -469,7 +469,9 @@ Bounds bounds_from_json(const JsonValue& a) {
 
 // Rule layout follows suprb.json: bounds and coef_ are nested JSON *strings*
 // (numpy arrays dumped by the reference). Mixed rules add "categories"
-// (allowed codes per categorical feature) and "category_coef_".
+// (allowed codes per categorical feature) and "category_coef_". Classification
+// rules store their class frequencies as "class_proba_" (a JSON string, like
+// coef_) instead of coef_ / intercept_ / category_coef_.
 JsonValue rule_to_json(const Rule& r) {
     JsonValue jr = JsonValue::object();
     jr["error_"] = r.error;
@@ -488,6 +490,11 @@ JsonValue rule_to_json(const Rule& r) {
     jr["match"] = match;
     jr["is_fitted_"] = r.is_fitted;
     JsonValue m = JsonValue::object();
+    if (r.n_classes) {
+        m["class_proba_"] = vector_to_json(r.proba).dump();
+        jr["model"] = m;
+        return jr;
+    }
     m["coef_"] = vector_to_json(r.model.coef).dump();
     m["intercept_"] = r.model.intercept;
     if (r.schema) {
@@ -530,23 +537,32 @@ SchemaPtr schema_from_json(const JsonValue& fs, size_t n_features) {
 }
 
 /// Parses one rule and validates it against the schema (if any); malformed input throws.
-RulePtr rule_from_json(const JsonValue& jr, const std::shared_ptr<const Bounds>& input_space, const SchemaPtr& schema) {
+RulePtr rule_from_json(const JsonValue& jr, const std::shared_ptr<const Bounds>& input_space, const SchemaPtr& schema,
+                       uint32_t n_classes) {
     auto r = std::make_shared<Rule>();
     r->bounds = bounds_from_json(JsonValue::parse(jr.at("match").at("bounds").as_string()));
     r->input_space = input_space;
-    r->model.coef = vector_from_json(JsonValue::parse(jr.at("model").at("coef_").as_string()));
-    r->model.intercept = jr.at("model").at("intercept_").as_double();
     r->error = jr.at("error_").as_double();
     r->experience = jr.at("experience_").as_double();
     r->is_fitted = jr.contains("is_fitted_") ? jr.at("is_fitted_").as_bool() : true;
-    if (r->bounds.dims() != r->model.coef.size()) throw std::runtime_error("json::load: bounds/coef dimension mismatch");
+    if (n_classes) {
+        r->n_classes = n_classes;
+        r->proba = vector_from_json(JsonValue::parse(jr.at("model").at("class_proba_").as_string()));
+        if (r->proba.size() != n_classes) throw std::runtime_error("json::load: class_proba_ has the wrong length");
+    } else {
+        r->model.coef = vector_from_json(JsonValue::parse(jr.at("model").at("coef_").as_string()));
+        r->model.intercept = jr.at("model").at("intercept_").as_double();
+        if (r->bounds.dims() != r->model.coef.size())
+            throw std::runtime_error("json::load: bounds/coef dimension mismatch");
+    }
     if (!schema) return r;
 
     const FeatureSchema& S = *schema;
     if (r->bounds.dims() != S.n_features) throw std::runtime_error("json::load: rule/schema dimension mismatch");
     const auto& cats = jr.at("match").at("categories").as_array();
-    const auto& cc = jr.at("model").at("category_coef_").as_array();
-    if (cats.size() != S.n_categorical() || cc.size() != S.n_categorical())
+    static const JsonValue::Array kNoCoef;
+    const auto& cc = n_classes ? kNoCoef : jr.at("model").at("category_coef_").as_array();
+    if (cats.size() != S.n_categorical() || (!n_classes && cc.size() != S.n_categorical()))
         throw std::runtime_error("json::load: rule has the wrong number of category sets");
     r->schema = schema;
     for (size_t p = 0; p < S.n_categorical(); ++p) {
@@ -559,6 +575,7 @@ RulePtr rule_from_json(const JsonValue& jr, const std::shared_ptr<const Bounds>&
         }
         if (mask.none()) throw std::runtime_error("json::load: empty category set");
         r->categories.push_back(std::move(mask));
+        if (n_classes) continue;
         Vector v = vector_from_json(cc[p]);
         if (v.size() != S.cardinality[p]) throw std::runtime_error("json::load: category_coef_ has the wrong length");
         r->category_coef.push_back(std::move(v));
@@ -595,6 +612,13 @@ JsonValue dump(const SupRB& model, const std::string& filename, int indent) {
     doc["pool"] = pool;
     doc["input_space"] = bounds_to_json(model.input_space()).dump();
     if (const auto& s = model.schema()) doc["feature_schema"] = schema_to_json(*s);
+    // Only for classification: regression files keep the reference format.
+    if (model.fitted_task().is_classification()) {
+        JsonValue task = JsonValue::object();
+        task["type"] = to_string(Task::Type::Classification);
+        task["n_classes"] = model.fitted_task().n_classes;
+        doc["task"] = task;
+    }
     // Like the config entry, only for non-zero defaults (a missing entry means 0).
     if (model.default_rule != DefaultRule::Zero && model.default_rule_model())
         doc["default_rule"] = rule_to_json(*model.default_rule_model());
@@ -629,8 +653,24 @@ LoadedModel load_from_string(const std::string& text) {
 
     auto input_space = std::make_shared<const Bounds>(m.input_space);
     if (doc.contains("feature_schema")) m.schema = schema_from_json(doc.at("feature_schema"), m.input_space.dims());
-    for (const auto& jr : doc.at("pool").as_array()) m.pool.push_back(rule_from_json(jr, input_space, m.schema));
-    if (doc.contains("default_rule")) m.default_rule = rule_from_json(doc.at("default_rule"), input_space, m.schema);
+    if (doc.contains("task")) {
+        const JsonValue& t = doc.at("task");
+        try {
+            m.task.type = task_type_from_string(t.at("type").as_string());
+        } catch (const std::invalid_argument& e) {
+            throw std::runtime_error(std::string("json::load: ") + e.what());
+        }
+        if (m.task.is_classification()) {
+            const int64_t k = t.at("n_classes").as_int();
+            if (k < 2 || k > std::numeric_limits<uint32_t>::max())
+                throw std::runtime_error("json::load: n_classes must be >= 2");
+            m.task.n_classes = static_cast<uint32_t>(k);
+        }
+    }
+    const uint32_t k = m.task.is_classification() ? m.task.n_classes : 0;
+    for (const auto& jr : doc.at("pool").as_array()) m.pool.push_back(rule_from_json(jr, input_space, m.schema, k));
+    if (doc.contains("default_rule"))
+        m.default_rule = rule_from_json(doc.at("default_rule"), input_space, m.schema, k);
     return m;
 }
 
@@ -642,7 +682,16 @@ LoadedModel load(const std::string& filename) {
     return load_from_string(ss.str());
 }
 
-Vector LoadedModel::predict(const Matrix& X, PredictionReport* report) const {
+Vector LoadedModel::predict(const Matrix& X, PredictionReport* report) const { return predict_impl(X, report, nullptr); }
+
+Matrix LoadedModel::predict_proba(const Matrix& X, PredictionReport* report) const {
+    if (!task.is_classification()) throw std::logic_error("LoadedModel::predict_proba: the model is not a classifier");
+    Matrix P;
+    predict_impl(X, report, &P);
+    return P;
+}
+
+Vector LoadedModel::predict_impl(const Matrix& X, PredictionReport* report, Matrix* proba) const {
     const size_t dims = !pool.empty() ? pool.front()->bounds.dims() : input_space.dims();
     if (dims != 0 && X.cols != dims)
         throw std::invalid_argument("LoadedModel::predict: X has " + std::to_string(X.cols) + " features, expected " +
@@ -652,7 +701,8 @@ Vector LoadedModel::predict(const Matrix& X, PredictionReport* report) const {
     for (const auto& r : pool) sub.push_back(r.get());
     ErrorExperienceHeuristic mixing(experience_weight);
     mixing.default_rule = default_rule;
-    return predict_with_report(mixing, sub, X, input_space, schema.get(), bounds_policy, report, print_warnings);
+    mixing.task = task;
+    return predict_with_report(mixing, sub, X, input_space, schema.get(), bounds_policy, report, print_warnings, proba);
 }
 
 }  // namespace json
