@@ -144,6 +144,53 @@ void test_mutations(const Matrix& X, const Vector& y) {
     CHECK(rd::Uniform(0.0)(*parent, rng)->bounds.upper == parent->bounds.upper);
 }
 
+// Force crossings on opposite sides and a legal change on a third numeric axis.
+struct CrossOrigin : rd::Normal {
+    void mutate(Rule& r, Rng&, double) const override {
+        r.bounds = box({0.4, -0.8, -0.5, 0}, {0.6, -0.2, 0.5, 2});
+    }
+};
+
+void test_es_origin() {
+    const Matrix X = Matrix::from_rows({{-1, -1, -1, 0}, {0.25, 0.25, 0.25, 2}, {1, 1, 1, 1}});
+    const Vector y{-1, 0, 1};
+    const Vector origin{0.25, 0.25, 0.25, 1.6};  // synthetic categorical draw rounds to 2
+    auto schema = std::make_shared<FeatureSchema>(4, std::vector<size_t>{3}, std::vector<uint32_t>{3});
+    rd::ES1xLambda es(0, 1, ',');
+    es.mutation = std::make_shared<CrossOrigin>();
+    es.set_schema(schema, std::make_shared<rd::CategoryBitFlip>(3.0));  // flip every category
+    es.set_bounds_if_missing(std::make_shared<Bounds>(estimate_bounds(X)));
+    Rng rng(7);
+    auto start = (*es.init)(rng, &origin);
+    start->bounds = box({0.3, -0.5, -0.7, 0}, {0.9, 0.1, 0.8, 2});  // possible NormalInit miss
+    auto parent = es.optimize_single(X, y, start, origin, rng);
+    CHECK(parent->bounds.lower == Vector({0.25, -0.5, -0.7, 0}));
+    CHECK(parent->bounds.upper == Vector({0.9, 0.25, 0.8, 2}));
+    CHECK(parent->match_idx == std::vector<uint32_t>{1});
+
+    es.n_iter = 1;
+    auto child = es.optimize_single(X, y, parent, origin, rng);
+    CHECK(child->bounds.lower == Vector({0.25, -0.8, -0.5, 0}));
+    CHECK(child->bounds.upper == Vector({0.6, 0.25, 0.5, 2}));
+    CHECK(child->categories[0].all());  // restore 2, keep newly admitted 0 and 1
+    CHECK(child->matches(X.row(1)) && child->match_idx == std::vector<uint32_t>{1});
+    CHECK(parent->categories[0].members() == std::vector<uint32_t>{2});
+
+    // End to end: a clip endpoint equal to the sampled origin is legal. Moving it
+    // just below the origin must fail even when no mutation will take place.
+    const Matrix one = Matrix::from_rows({{0.25}});
+    const Vector target{1};
+    Pool pool;
+    rd::ES1xLambda clipped(0, 1, ',');
+    clipped.pool = &pool;
+    clipped.constraint = std::make_shared<rd::Clip>(std::make_shared<Bounds>(box({0.0}, {0.25})));
+    clipped.set_bounds_if_missing(std::make_shared<Bounds>(box({0.0}, {1.0})));
+    CHECK(clipped.optimize(one, target, 1).size() == 1);
+    clipped.constraint = std::make_shared<rd::CombinedConstraint>(std::make_shared<rd::MinRange>(),
+        std::make_shared<rd::Clip>(std::make_shared<Bounds>(box({0.0}, {std::nextafter(0.25, 0.0)}))));
+    CHECK_THROWS(clipped.optimize(one, target, 1), std::invalid_argument);
+}
+
 void test_inits() {
     Rng rng(2);
     const Vector mean{0.25};
@@ -793,6 +840,7 @@ int main() {
     make_data(300, 99, X, y);
 
     test_mutations(X, y);
+    test_es_origin();
     test_inits();
     test_origins(X, y);
     test_selections(X, y);

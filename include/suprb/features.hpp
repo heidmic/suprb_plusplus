@@ -9,6 +9,7 @@
 // category, treated according to `UnknownCategory`.
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -117,6 +118,12 @@ struct FeatureSchema {
 
     bool is_categorical(size_t j) const { return position[j] >= 0; }
     size_t n_categorical() const { return categorical.size(); }
+
+    /// Training origins can be continuous box draws; use the nearest valid category.
+    uint32_t origin_code(size_t p, double v) const {
+        if (!std::isfinite(v)) v = 0.0;
+        return static_cast<uint32_t>(std::clamp(std::round(v), 0.0, static_cast<double>(cardinality[p] - 1)));
+    }
 
     /// Category code of value v for categorical feature p, or -1 if unknown.
     int64_t code(size_t p, double v) const {

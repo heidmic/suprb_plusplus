@@ -518,6 +518,11 @@ extended format that the Python package cannot load.
 
 ## Differences from the Python implementation
 
+- **ES rule discovery**: Each ES run keeps its original point covered. After initialization or
+  mutation, only a numeric endpoint that excludes the origin is moved back to it; categorical
+  masks retain the origin category. The configured constraint still applies: if it excludes
+  the origin (e.g. an explicit numeric `Clip` box), discovery reports a configuration error
+  rather than moving the origin or expanding the clip box. Novelty search is unchanged.
 - **Random numbers**: A custom, platform-independent generator (`random.hpp`)
   replaces NumPy. The same seed yields reproducible runs in C++, but **not**
   the same number sequences as in Python. Results are therefore comparable

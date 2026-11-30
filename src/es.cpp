@@ -31,12 +31,19 @@ std::vector<RulePtr> ES1xLambda::optimize(const Matrix& X, const Vector& y, size
     Rng rng(seed);
     const std::vector<uint64_t> child_seeds = rng.spawn_seeds(n_rules);
     const auto origins = (*origin_generation)(n_rules, X, y, *pool, elitist, rng);
-    const auto initial = initial_rules(origins, X, y, rng);
+    if (origins.size() != n_rules) throw std::invalid_argument("ES1xLambda: expected one origin per rule");
+    // Sample starts on the original serial RNG stream; fit them in their anchored ES runs.
+    std::vector<RulePtr> initial;
+    initial.reserve(n_rules);
+    for (const auto& origin : origins) {
+        if (origin.size() != X.cols) throw std::invalid_argument("ES1xLambda: origin dimension mismatch");
+        initial.push_back((*init)(rng, &origin));
+    }
 
     std::vector<RulePtr> results(n_rules);
     detail::parallel_for(n_rules, n_jobs, [&](size_t i) {
         Rng r(child_seeds[i]);
-        results[i] = optimize_single(X, y, initial[i], r);
+        results[i] = optimize_single(X, y, initial[i], origins[i], r);
     });
     return filter_invalid_rules(X, y, results);
 }
@@ -47,7 +54,35 @@ std::vector<RulePtr> ES1xLambda::optimize(const Matrix& X, const Vector& y, size
 //   '&'  like ',' but stops once the last `delay` elitists brought no improvement
 //        over the oldest one; that oldest elitist is returned.
 // Children that do not match any training sample are discarded.
-RulePtr ES1xLambda::optimize_single(const Matrix& X, const Vector& y, RulePtr initial_rule, Rng& rng) const {
+RulePtr ES1xLambda::optimize_single(const Matrix& X, const Vector& y, RulePtr initial_rule, Vector origin,
+                                    Rng& rng) const {
+    if (origin.size() != initial_rule->bounds.dims() || origin.size() != X.cols)
+        throw std::invalid_argument("ES1xLambda: origin dimension mismatch");
+    const auto schema = initial_rule->schema;
+    if (schema) {
+        for (size_t p = 0; p < schema->n_categorical(); ++p) {
+            const size_t j = schema->categorical[p];
+            origin[j] = schema->origin_code(p, origin[j]);
+        }
+    }
+
+    auto fit_at_origin = [&](Rule& rule) {
+        for (size_t j = 0; j < origin.size(); ++j) {
+            if (schema && schema->is_categorical(j)) {
+                rule.categories[schema->position[j]].set(static_cast<uint32_t>(origin[j]));
+            } else {
+                rule.bounds.lower[j] = std::min(rule.bounds.lower[j], origin[j]);
+                rule.bounds.upper[j] = std::max(rule.bounds.upper[j], origin[j]);
+            }
+        }
+        (*constraint)(rule);
+        if (!rule.matches(origin.data()))
+            throw std::invalid_argument("ES1xLambda: configured constraint " + constraint->class_name() +
+                                        " excludes the selected origin; check the clip bounds");
+        rule.fit(X, y);
+    };
+
+    fit_at_origin(*initial_rule);
     RulePtr elitist_rule = std::move(initial_rule);
     std::deque<RulePtr> elitists;  // sliding window of the last `delay` elitists, only for '&'
 
@@ -62,8 +97,7 @@ RulePtr ES1xLambda::optimize_single(const Matrix& X, const Vector& y, RulePtr in
         children.clear();
         for (size_t c = 0; c < lmbda; ++c) {
             RulePtr child = (*mutation)(*elitist_rule, rng);
-            (*constraint)(*child);
-            child->fit(X, y);
+            fit_at_origin(*child);
             if (child->is_fitted && child->experience > 0) children.push_back(std::move(child));
         }
         if (children.empty()) continue;

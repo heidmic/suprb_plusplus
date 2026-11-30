@@ -35,6 +35,17 @@ def small(**kw):
     return SupRB(**params)
 
 
+def test_es_clip_excluding_origin_reports_configuration_error(data):
+    from suprb_cpp.optimizer.rule.constraint import Clip
+
+    X, y = data  # every sampled origin is outside the first clip interval
+    clip = Clip(bounds=np.array([[2.0, 3.0], [-1.0, 1.0]]))
+    model = small(rule_discovery=ES1xLambda(constraint=clip))
+    with pytest.warns(UserWarning, match="excludes the selected origin"):
+        model.fit(X, y)
+    assert model.is_error_ and model.stop_reason_ == "error"
+
+
 # ---------------------------------------------------------------- early stopping
 def test_early_stopping_stops_and_reports(data, capsys):
     X, y = data
