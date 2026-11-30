@@ -15,6 +15,7 @@
 #include "suprb/matrix.hpp"
 #include "suprb/portable_math.hpp"
 #include "suprb/ridge.hpp"
+#include "suprb/task.hpp"
 
 namespace suprb {
 
@@ -73,6 +74,10 @@ struct VolumeWu : VolumeRuleFitness {
 /// encoding of the categories the rule admits; `model.coef` keeps one entry per
 /// column (0 for categorical columns) and `category_coef[p][c]` holds the one-hot
 /// coefficient of category c (0 for categories outside the mask).
+///
+/// Classification rules (`n_classes > 0`) predict the class frequencies of
+/// their match set (`proba`) instead; `model` stays unfitted and `error` is the
+/// Brier score of `proba` on the match set (see task.hpp).
 class Rule {
 public:
     Rule() = default;
@@ -95,6 +100,7 @@ public:
     }
 
     /// Match the data, fit the local model and evaluate error/fitness/experience.
+    /// Classification: y holds class codes 0..n_classes-1.
     /// If the match set is identical to the one of the last fit, the local model
     /// (and therefore its predictions and error) is reused; fitness is always
     /// recomputed because it depends on the (possibly changed) volume.
@@ -144,6 +150,7 @@ public:
     std::shared_ptr<const RuleFitness> fitness_fn;
     SchemaPtr schema;                       // null: all features numeric
     std::vector<CategoryMask> categories;   // one per categorical feature (schema order)
+    uint32_t n_classes = 0;                 // > 0: classification rule (set by RuleInit)
 
     // ---- fitted state
     bool is_fitted = false;
@@ -153,7 +160,8 @@ public:
     std::vector<uint32_t> match_idx;   // indices of matched training samples
     std::vector<uint64_t> match_bits;  // same, as bitset (for fast Hamming distances)
     size_t n_samples = 0;              // size of the training set the match set refers to
-    Vector pred;                       // predictions on X[match_idx]
+    Vector pred;                       // predictions on X[match_idx] (regression only)
+    Vector proba;                      // classification: class frequencies of the match set
     std::vector<Vector> category_coef; // one-hot coefficients per categorical feature (size k)
 
     // ---- transient (novelty search)
@@ -168,6 +176,7 @@ private:
         return schema->unknown == UnknownCategory::DontCare && categories[p].all();
     }
     void fit_mixed_model(const Matrix& X, const Vector& y);
+    void fit_class_frequencies(const Vector& y);
     bool model_valid_ = false;
 };
 
@@ -177,9 +186,10 @@ using Pool = std::vector<RulePtr>;
 // ---------------------------------------------------------------- default rule
 /// Prediction for samples that no selected rule matches (SupRB::default_rule).
 enum class DefaultRule {
-    Zero,    // 0, as the Python reference (= the training mean for a standardised target)
-    Mean,    // mean of the training target
-    Linear,  // ridge model fitted on all training samples
+    Zero,    // 0, as the Python reference (= the training mean for a standardised target);
+             // classification: uniform class probabilities
+    Mean,    // mean of the training target; classification: training class frequencies
+    Linear,  // ridge model fitted on all training samples (regression only)
 };
 
 inline std::string to_string(DefaultRule d) {
@@ -200,8 +210,9 @@ inline DefaultRule default_rule_from_string(const std::string& s) {
 /// (every category, if `schema` is set), its match set is all samples and its
 /// local model is constant (Zero, Mean) or ridge with `alpha` (Linear). It is
 /// never matched like a pool rule; the mixing model evaluates it where no
-/// selected rule matches.
+/// selected rule matches. With `n_classes > 0` it is a classification rule
+/// (Linear is then an std::invalid_argument).
 RulePtr make_default_rule(DefaultRule kind, const Matrix& X, const Vector& y, const SchemaPtr& schema,
-                          std::shared_ptr<const Bounds> input_space, double alpha);
+                          std::shared_ptr<const Bounds> input_space, double alpha, uint32_t n_classes = 0);
 
 }  // namespace suprb

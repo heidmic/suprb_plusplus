@@ -99,7 +99,7 @@ std::vector<uint32_t> rows_of(const std::vector<uint8_t>& mask) {
 
 Vector predict_with_report(const MixingModel& mixing, const std::vector<const Rule*>& rules, const Matrix& X,
                            const Bounds& input_space, const FeatureSchema* schema, const BoundsPolicy& policy,
-                           PredictionReport* report, bool print_warnings) {
+                           PredictionReport* report, bool print_warnings, Matrix* proba) {
     policy.validate();
     PredictionReport local;
     PredictionReport& r = report ? *report : local;
@@ -138,7 +138,16 @@ Vector predict_with_report(const MixingModel& mixing, const std::vector<const Ru
     options.matched = &matched;
     if (use_m) options.match = &Xm;
     if (!skip.empty()) options.use_default = &skip;
-    Vector pred = mixing(use_e ? Xe : X, rules, /*cache=*/false, options);
+    const Matrix& Xeval = use_e ? Xe : X;
+    Vector pred;
+    if (mixing.task.is_classification()) {
+        Matrix P = mixing.predict_proba(Xeval, rules, /*cache=*/false, options);
+        pred = argmax_rows(P);
+        if (proba) *proba = std::move(P);
+    } else {
+        if (proba) throw std::logic_error("predict_proba: the model is not a classifier");
+        pred = mixing(Xeval, rules, /*cache=*/false, options);
+    }
     for (uint8_t& m : matched) m = !m;
     r.unmatched = rows_of(matched);
     if (print_warnings && !r.empty()) std::cerr << "SupRB: warning: " << r.summary() << std::endl;

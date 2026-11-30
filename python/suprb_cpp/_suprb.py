@@ -1,4 +1,4 @@
-"""The sklearn estimator ``suprb_cpp.SupRB``."""
+"""The sklearn estimators ``suprb_cpp.SupRB``, ``SupRBRegressor`` and ``SupRBClassifier``."""
 
 from __future__ import annotations
 
@@ -8,14 +8,18 @@ import traceback
 import warnings
 from dataclasses import dataclass
 
+import json as _json
+
 import numpy as np
-from sklearn.base import BaseEstimator, RegressorMixin
+from sklearn.base import BaseEstimator, ClassifierMixin, RegressorMixin
+from sklearn.utils.metaestimators import available_if
+from sklearn.utils.multiclass import check_classification_targets
 from sklearn.utils.validation import check_is_fitted, validate_data
 
 from . import _core
 
 __all__ = [
-    "SupRB", "Rule", "Solution", "PopulationEmptyWarning", "PredictionWarning", "OutOfBoundsWarning",
+    "SupRB", "SupRBRegressor", "SupRBClassifier", "Rule", "Solution", "PopulationEmptyWarning", "PredictionWarning", "OutOfBoundsWarning",
     "UnknownCategoryWarning", "DefaultRuleWarning", "to_spec",
 ]
 
@@ -47,6 +51,10 @@ class DefaultRuleWarning(PredictionWarning):
 class Rule:
     """A fitted rule: interval condition ``bounds`` (n_features, 2) and a local Ridge model.
 
+    Classification rules have ``proba`` (class frequencies of the match set, in
+    the order of ``classes_``) instead of a Ridge model; ``predict`` then returns
+    these probabilities for every row.
+
     With categorical features, ``categories[p]`` holds the admitted category codes of
     column ``categorical_features[p]`` (its ``bounds`` row is then ignored), and the
     local model adds ``category_coef[p][code]`` (one-hot coefficients) to the linear
@@ -65,6 +73,7 @@ class Rule:
     category_coef: tuple = ()
     cardinalities: tuple = ()
     unknown_category: str = "dontcare"
+    proba: np.ndarray | None = None
 
     def _numeric(self, n_features: int) -> np.ndarray:
         num = np.ones(n_features, dtype=bool)
@@ -91,6 +100,8 @@ class Rule:
 
     def predict(self, X: np.ndarray) -> np.ndarray:
         X = np.asarray(X, dtype=float)
+        if self.proba is not None:
+            return np.tile(self.proba, (X.shape[0], 1))
         if not self.categorical_features:
             return X @ self.coef + self.intercept
         num = self._numeric(X.shape[1])
@@ -169,6 +180,7 @@ def _check_int(name, value, minimum):
 
 _UNKNOWN_CATEGORY = ("dontcare", "nomatch")
 _DEFAULT_RULE = ("zero", "mean", "linear")
+_TASKS = ("regression", "classification")
 _OUT_OF_BOUNDS = ("default", "clamp", "extrapolate")
 # Every rule stores a bitset and k one-hot coefficients per categorical feature.
 _MAX_CATEGORIES = 2**16
@@ -186,10 +198,12 @@ _HISTORY_INT_KEYS = frozenset(
 
 
 # ============================================================================ estimator
-class SupRB(RegressorMixin, BaseEstimator):
+class _BaseSupRB(BaseEstimator):
     """SupRB — the supervised rule-based learning system, C++ backend.
 
-    Drop-in replacement for ``suprb.SupRB`` (same parameters and defaults).
+    Drop-in replacement for ``suprb.SupRB`` (same parameters and defaults);
+    ``SupRBRegressor`` is the same class. ``SupRBClassifier`` (C++ extension,
+    see below) takes the same parameters.
     Components are configured with the classes in ``suprb_cpp.optimizer`` /
     ``suprb_cpp.rule`` / ``suprb_cpp.solution`` (or the identical classes of the
     Python package ``suprb``).
@@ -241,13 +255,17 @@ class SupRB(RegressorMixin, BaseEstimator):
         Mutation of the category sets in rule discovery. ``None``:
         ``CategoryIncrease`` for ``HalfnormIncrease``/``UniformIncrease``, else
         ``CategoryBitFlip``.
-    default_rule : {"zero", "mean", "linear"}, default="zero"
+    default_rule : {"zero", "mean", "linear"} or None, default=None
         Prediction for samples that no rule of a solution matches (C++
         extension): ``"zero"`` as the reference, ``"mean"`` the training mean of
         ``y``, ``"linear"`` a Ridge model fitted once on all training data. The
         default rule is part of every solution: solution composition sees its
         predictions in the error, it does not count towards the complexity and
-        it cannot be deselected (``default_rule_``).
+        it cannot be deselected (``default_rule_``). For classification,
+        ``"zero"`` predicts uniform class probabilities, ``"mean"`` the training
+        class frequencies, and ``"linear"`` is not available. ``None``:
+        ``"zero"`` for regression (as the reference), ``"mean"`` for
+        classification.
     oob_tolerance : float, default=0.005
         Prediction (C++ extension): numeric inputs within ``oob_tolerance`` times
         the feature's range of ``input_space_`` count as inside: they are matched
@@ -263,8 +281,22 @@ class SupRB(RegressorMixin, BaseEstimator):
         Both parameters are read at predict time and also apply after ``fit``
         or loading.
 
+    Classification (C++ extension)
+    ------------------------------
+    Rules predict the class frequencies of their match set; the rule error
+    (rule fitness, mixing weights, acceptance) is their Brier score. Solution
+    composition uses ``1 - balanced accuracy`` of the mixed prediction as the
+    solution error, so the elitist and the Pareto front are chosen by a metric
+    that is insensitive to class imbalance (``history_["training_score"]`` is
+    the balanced accuracy). Classification is ``SupRBClassifier``; ``SupRB``
+    always treats ``y`` as a regression target, also for integer labels.
+
     Attributes
     ----------
+    task_ : {"regression", "classification"}
+        ``"regression"`` for ``SupRB``, ``"classification"`` for ``SupRBClassifier``.
+    classes_ : ndarray of shape (n_classes,)
+        ``SupRBClassifier`` only: the class labels (``predict_proba`` columns).
     pool_ : list of Rule
     elitist_ : Solution
     pareto_front_ : list of Solution or None (SPEA2 only)
@@ -324,7 +356,7 @@ class SupRB(RegressorMixin, BaseEstimator):
         categorical_cardinalities=None,
         unknown_category: str = "dontcare",
         categorical_mutation=None,
-        default_rule: str = "zero",
+        default_rule: str | None = None,
         oob_tolerance: float = 0.005,
         out_of_bounds: str = "default",
     ):
@@ -350,10 +382,16 @@ class SupRB(RegressorMixin, BaseEstimator):
         self.out_of_bounds = out_of_bounds
 
     # ------------------------------------------------------------------ sklearn tags
+    # "regression" or "classification", fixed by the public subclass
+    _task = None
+
     def __sklearn_tags__(self):
         tags = super().__sklearn_tags__()
         tags.non_deterministic = True
-        tags.regressor_tags.poor_score = True
+        if tags.regressor_tags is not None:
+            tags.regressor_tags.poor_score = True
+        if tags.classifier_tags is not None:
+            tags.classifier_tags.poor_score = True
         return tags
 
     # ------------------------------------------------------------------ categorical features
@@ -440,7 +478,7 @@ class SupRB(RegressorMixin, BaseEstimator):
         return np.asarray([] if s is None else s["cardinalities"], dtype=np.int64)
 
     # ------------------------------------------------------------------ fit / predict
-    def _make_model(self, categorical=([], [])) -> "_core.Model":
+    def _make_model(self, categorical=([], []), task="regression", n_classes=0) -> "_core.Model":
         if self.logger is not None:
             raise ValueError(
                 "SupRB C++ does not support suprb loggers; use history_ (recorded on every fit) "
@@ -464,9 +502,22 @@ class SupRB(RegressorMixin, BaseEstimator):
             categorical_cardinalities=categorical[1],
             unknown_category=self.unknown_category,
             categorical_mutation=to_spec(self.categorical_mutation),
-            default_rule=self._check_choice("default_rule", self.default_rule, _DEFAULT_RULE),
+            default_rule=self._resolve_default_rule(task),
             **dict(zip(("oob_tolerance", "out_of_bounds"), self._bounds_policy())),
+            task=task,
+            n_classes=n_classes,
         )
+
+    def _resolve_default_rule(self, task):
+        if self.default_rule is None:
+            return "mean" if task == "classification" else "zero"
+        rule = self._check_choice("default_rule", self.default_rule, _DEFAULT_RULE)
+        if task == "classification" and rule == "linear":
+            raise ValueError("default_rule='linear' is not available for classification; use 'mean', 'zero' or None")
+        return rule
+
+    def _is_classifier(self) -> bool:
+        return self._task == "classification"
 
     def _bounds_policy(self):
         tol = self.oob_tolerance
@@ -491,13 +542,27 @@ class SupRB(RegressorMixin, BaseEstimator):
             Keep only the elitist's rules afterwards (as ``suprb.SupRB.fit``);
             the model can then only predict.
         """
-        X, y = validate_data(self, X, y, ensure_2d=True, y_numeric=True, dtype=np.float64)
+        X, y = validate_data(self, X, y, ensure_2d=True, y_numeric=self._task == "regression", dtype=np.float64)
         if y.ndim == 2 and y.shape[1] == 1:
             y = y.ravel()
         if y.ndim != 1:
-            raise ValueError("SupRB C++ supports only single-output regression (y of shape (n_samples,))")
+            raise ValueError("SupRB C++ supports only single-output targets (y of shape (n_samples,))")
 
-        model = self._make_model(self._categorical_config(X))
+        task = self._task
+        n_classes = 0
+        if task == "classification":
+            check_classification_targets(y)
+            classes, codes = np.unique(y, return_inverse=True)
+            if classes.size < 2:
+                raise ValueError(f"classification needs samples of at least 2 classes in y, "
+                                 f"but y contains only one class: {classes[0]!r}")
+            y, n_classes = codes.astype(np.float64), int(classes.size)
+        else:
+            y = np.asarray(y, dtype=np.float64)
+        model = self._make_model(self._categorical_config(X), task, n_classes)
+        self.task_ = task
+        if task == "classification":
+            self.classes_ = classes
         self.is_error_ = False
         # Exceptions raised by the user callback must propagate unchanged; any other
         # error becomes the reference's "bad configuration" warning (graceful exit).
@@ -579,14 +644,34 @@ class SupRB(RegressorMixin, BaseEstimator):
         return X
 
     def predict(self, X) -> np.ndarray:
-        """Predict ``X``; warns about out-of-bounds, unknown-category and unmatched samples."""
+        """Predict ``X`` (classification: class labels); warns about out-of-bounds,
+        unknown-category and unmatched samples."""
         X = self._validate_predict_X(X)
+        classifier = getattr(self, "task_", "regression") == "classification"
         if getattr(self, "is_error_", False):
-            return np.zeros(X.shape[0])
+            return np.full(X.shape[0], self.classes_[0]) if classifier else np.zeros(X.shape[0])
         self.model_.set_bounds_policy(*self._bounds_policy())
         pred, report = self.model_.predict(X, report=True)
         self._warn_report(report, X.shape[0])
-        return pred
+        return self.classes_[pred.astype(np.int64)] if classifier else pred
+
+    @available_if(_is_classifier)
+    def predict_proba(self, X) -> np.ndarray:
+        """Classification: class probabilities of shape (n_samples, n_classes), columns
+        in the order of ``classes_`` (the mixed class frequencies of the matching
+        rules, or the default rule's); warns like ``predict``."""
+        X = self._validate_predict_X(X)
+        if getattr(self, "is_error_", False):
+            return np.full((X.shape[0], self.classes_.size), 1.0 / self.classes_.size)
+        self.model_.set_bounds_policy(*self._bounds_policy())
+        proba, report = self.model_.predict(X, report=True, proba=True)
+        self._warn_report(report, X.shape[0])
+        return proba
+
+    @available_if(_is_classifier)
+    def predict_log_proba(self, X) -> np.ndarray:
+        with np.errstate(divide="ignore"):
+            return np.log(self.predict_proba(X))
 
     def diagnose(self, X) -> dict:
         """Which samples of ``X`` ``predict`` would treat specially.
@@ -661,14 +746,17 @@ class SupRB(RegressorMixin, BaseEstimator):
     def default_rule_(self) -> Rule:
         check_is_fitted(self, "model_")
         d = self.model_.default_rule()
-        if d is None:  # JSON files without a default rule: constant 0
+        if d is None:  # JSON files without a default rule: constant 0 (classification: uniform)
             space = self.input_space_
             d = dict(bounds=space, coef=np.zeros(len(space)), intercept=0.0, error=float("nan"),
                      fitness=float("nan"), experience=0.0, is_fitted=True)
+            classifier = getattr(self, "task_", None) == "classification"
+            if classifier:
+                d["proba"] = np.full(self.classes_.size, 1.0 / self.classes_.size)
             s = self.model_.schema()
             if s is not None:
                 d["categories"] = tuple(np.arange(k) for k in s["cardinalities"])
-                d["category_coef"] = tuple(np.zeros(k) for k in s["cardinalities"])
+                d["category_coef"] = () if classifier else tuple(np.zeros(k) for k in s["cardinalities"])
         return self._rule(d)
 
     @property
@@ -701,10 +789,36 @@ class SupRB(RegressorMixin, BaseEstimator):
         check_is_fitted(self, "model_")
         if not self.model_.is_loaded:
             self.model_.set_bounds_policy(*self._bounds_policy())
-        return self.model_.to_json(-1 if indent is None else indent)
+        text = self.model_.to_json(-1 if indent is None else indent)
+        if getattr(self, "task_", None) != "classification":
+            return text
+        # The class labels are only known here: add them to the C++ "task" entry.
+        doc = _json.loads(text)
+        doc["task"]["classes"] = self.classes_.tolist()
+        return _json.dumps(doc, indent=indent)
 
     def _cleanup(self):
         """Keep only the elitist's rules (``suprb.SupRB._cleanup``)."""
         check_is_fitted(self, "model_")
         self.model_.cleanup()
 
+
+# ============================================================================ public estimators
+class SupRB(RegressorMixin, _BaseSupRB):
+    __doc__ = _BaseSupRB.__doc__
+    _task = "regression"
+
+
+# The regressor under its sklearn-style name; the same class (repr, pickles and
+# isinstance checks are those of SupRB).
+SupRBRegressor = SupRB
+
+
+class SupRBClassifier(ClassifierMixin, _BaseSupRB):
+    """SupRB for classification (``y`` holds class labels); parameters as ``SupRB``.
+
+    Rules predict class frequencies, rule errors are Brier scores and solution
+    composition selects by balanced accuracy (see "Classification" in ``SupRB``).
+    """
+
+    _task = "classification"

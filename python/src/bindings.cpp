@@ -538,6 +538,12 @@ py::array_t<double> to_numpy(const Vector& v) {
     return a;
 }
 
+py::array_t<double> matrix_to_numpy(const Matrix& M) {
+    py::array_t<double> a({static_cast<py::ssize_t>(M.rows), static_cast<py::ssize_t>(M.cols)});
+    std::copy(M.data.begin(), M.data.end(), a.mutable_data());
+    return a;
+}
+
 py::array_t<double> bounds_to_numpy(const Bounds& b) {
     py::array_t<double> a({static_cast<py::ssize_t>(b.dims()), static_cast<py::ssize_t>(2)});
     auto r = a.mutable_unchecked<2>();
@@ -559,6 +565,7 @@ py::dict rule_to_dict(const Rule& r) {
     d["bounds"] = bounds_to_numpy(r.bounds);
     d["coef"] = to_numpy(r.model.coef);
     d["intercept"] = r.model.intercept;
+    if (r.n_classes) d["proba"] = to_numpy(r.proba);
     d["error"] = r.error;
     d["fitness"] = r.fitness;
     d["experience"] = r.experience;
@@ -571,7 +578,8 @@ py::dict rule_to_dict(const Rule& r) {
             for (size_t i = 0; i < members.size(); ++i) a.mutable_data()[i] = members[i];
             cats.append(a);
         }
-        for (const auto& v : r.category_coef) coefs.append(to_numpy(v));
+        if (!r.n_classes)
+            for (const auto& v : r.category_coef) coefs.append(to_numpy(v));
         d["categories"] = py::tuple(cats);
         d["category_coef"] = py::tuple(coefs);
     }
@@ -633,10 +641,12 @@ public:
           int early_stopping_patience, double early_stopping_delta, std::vector<size_t> categorical_features,
           std::vector<uint32_t> categorical_cardinalities, const std::string& unknown_category,
           py::object categorical_mutation, const std::string& default_rule, double oob_tolerance,
-          const std::string& out_of_bounds) {
+          const std::string& out_of_bounds, const std::string& task, uint32_t n_classes) {
         est_ = std::make_unique<SupRB>();
         try {
             est_->default_rule = default_rule_from_string(default_rule);
+            est_->task.type = task_type_from_string(task);
+            est_->task.n_classes = n_classes;
         } catch (const std::invalid_argument& e) {
             throw ConfigError(e.what());
         }
@@ -742,18 +752,23 @@ public:
         return py::make_tuple(p.tolerance, to_string(p.mode));
     }
 
-    /// Predictions; with `report`, a tuple (predictions, dict) where the dict holds
-    /// the PredictionReport as int64 row-index arrays plus per-feature counts.
-    py::object predict(const py::array_t<double, py::array::c_style | py::array::forcecast>& Xa, bool report) const {
+    /// Predictions (classification: class codes; with `proba`, the class
+    /// probabilities); with `report`, a tuple (predictions, dict) where the dict
+    /// holds the PredictionReport as int64 row-index arrays plus per-feature counts.
+    py::object predict(const py::array_t<double, py::array::c_style | py::array::forcecast>& Xa, bool report,
+                       bool proba) const {
         const Matrix X = to_matrix(Xa);
         Vector pred;
+        Matrix P;
         PredictionReport r;
         {
             py::gil_scoped_release nogil;
-            if (loaded_) pred = loaded_->predict(X, report ? &r : nullptr);
-            else pred = est_->predict(X, report ? &r : nullptr);
+            PredictionReport* rp = report ? &r : nullptr;
+            if (proba) P = loaded_ ? loaded_->predict_proba(X, rp) : est_->predict_proba(X, rp);
+            else pred = loaded_ ? loaded_->predict(X, rp) : est_->predict(X, rp);
         }
-        if (!report) return to_numpy(pred);
+        py::object out = proba ? py::object(matrix_to_numpy(P)) : py::object(to_numpy(pred));
+        if (!report) return out;
         auto rows = [](const std::vector<uint32_t>& v) {
             py::array_t<int64_t> a(static_cast<py::ssize_t>(v.size()));
             std::copy(v.begin(), v.end(), a.mutable_data());
@@ -766,7 +781,7 @@ public:
         py::array_t<int64_t> per(static_cast<py::ssize_t>(r.out_of_bounds_per_feature.size()));
         std::copy(r.out_of_bounds_per_feature.begin(), r.out_of_bounds_per_feature.end(), per.mutable_data());
         d["out_of_bounds_per_feature"] = per;
-        return py::make_tuple(to_numpy(pred), d);
+        return py::make_tuple(out, d);
     }
 
     std::string to_json(int indent) const {
@@ -860,6 +875,11 @@ public:
     std::string stop_reason() const { return loaded_ ? std::string() : est_->stop_reason(); }
     size_t initial_rules_accepted() const { return loaded_ ? 0 : est_->initial_rules_accepted(); }
     size_t n_features_in() const { return loaded_ ? loaded_->input_space.dims() : est_->n_features_in(); }
+    /// (type, n_classes) of the fitted or loaded model.
+    py::tuple task() const {
+        const Task& t = loaded_ ? loaded_->task : est_->fitted_task();
+        return py::make_tuple(to_string(t.type), t.n_classes);
+    }
 
 private:
     Model() = default;
@@ -886,7 +906,7 @@ PYBIND11_MODULE(_core, m) {
     py::class_<Model>(m, "Model")
         .def(py::init<py::object, py::object, py::object, size_t, size_t, size_t, std::optional<uint64_t>, int, int,
                       int, double, std::vector<size_t>, std::vector<uint32_t>, const std::string&, py::object,
-                      const std::string&, double, const std::string&>(),
+                      const std::string&, double, const std::string&, const std::string&, uint32_t>(),
              py::arg("rule_discovery"), py::arg("solution_composition"), py::arg("matching_type"), py::arg("n_iter"),
              py::arg("n_initial_rules"), py::arg("n_rules"), py::arg("random_state"), py::arg("verbose"),
              py::arg("n_jobs"), py::arg("early_stopping_patience"), py::arg("early_stopping_delta"),
@@ -894,14 +914,15 @@ PYBIND11_MODULE(_core, m) {
              py::arg("categorical_cardinalities") = std::vector<uint32_t>{},
              py::arg("unknown_category") = "dontcare", py::arg("categorical_mutation") = py::none(),
              py::arg("default_rule") = "zero", py::arg("oob_tolerance") = BoundsPolicy{}.tolerance,
-             py::arg("out_of_bounds") = "default")
+             py::arg("out_of_bounds") = "default", py::arg("task") = "regression", py::arg("n_classes") = 0)
         .def_static("from_json", &Model::from_json, py::arg("text"))
         .def("fit", &Model::fit, py::arg("X"), py::arg("y"), py::arg("callback") = py::none())
         .def("history", &Model::history)
         .def("messages", &Model::messages)
         .def_property_readonly("stop_reason", &Model::stop_reason)
         .def_property_readonly("initial_rules_accepted", &Model::initial_rules_accepted)
-        .def("predict", &Model::predict, py::arg("X"), py::arg("report") = false)
+        .def("predict", &Model::predict, py::arg("X"), py::arg("report") = false, py::arg("proba") = false)
+        .def("task", &Model::task)
         .def("to_json", &Model::to_json, py::arg("indent") = -1)
         .def("cleanup", &Model::cleanup)
         .def("config_json", &Model::config_json)

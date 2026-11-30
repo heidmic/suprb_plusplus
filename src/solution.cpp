@@ -19,13 +19,15 @@ bool is_constant(const Rule& r) {
 }
 }  // namespace
 
-Vector ErrorExperienceHeuristic::operator()(const Matrix& X, const std::vector<const Rule*>& subpopulation,
-                                            bool cache, const MixingOptions& options) const {
-    std::vector<uint8_t>* matched = options.matched;
+/// Visits every (row, rule) pair in which a selected rule contributes to a row:
+/// add(i, rule, tau, k, x), where k is the rule's match-set position of row i
+/// (with `cache`) and x the row to evaluate the local model at (otherwise).
+/// Returns the per-row sum of the weights tau.
+template <class Add>
+Vector ErrorExperienceHeuristic::accumulate(const Matrix& X, const std::vector<const Rule*>& subpopulation, bool cache,
+                                            const MixingOptions& options, Add&& add) const {
     const size_t n = X.rows;
-    Vector pred(n, 0.0);
     Vector tau_sum(n, 0.0);
-
     if (cache) {
         if (options.match || options.use_default)
             throw std::logic_error("mixing(cache=true): match / use_default are not supported");
@@ -34,7 +36,7 @@ Vector ErrorExperienceHeuristic::operator()(const Matrix& X, const std::vector<c
             const double tau = (1.0 / r->error) * (r->experience * experience_weight);
             for (size_t k = 0; k < r->match_idx.size(); ++k) {
                 const uint32_t i = r->match_idx[k];
-                pred[i] += tau * r->pred[k];
+                add(i, *r, tau, k, nullptr);
                 tau_sum[i] += tau;
             }
         }
@@ -49,13 +51,29 @@ Vector ErrorExperienceHeuristic::operator()(const Matrix& X, const std::vector<c
             for (size_t s = 0; s < subpopulation.size(); ++s) {
                 const Rule* r = subpopulation[s];
                 if (!r->matches(xm)) continue;
-                pred[i] += taus[s] * r->predict_row(x);
+                add(i, *r, taus[s], size_t{0}, x);
                 tau_sum[i] += taus[s];
             }
         }
     }
     if (cache && default_rule && default_rule->n_samples != n)
         throw std::logic_error("mixing(cache=true): default rule was fitted on different data");
+    if (options.matched) {
+        options.matched->resize(n);
+        for (size_t i = 0; i < n; ++i) (*options.matched)[i] = tau_sum[i] > 0.0 ? 1 : 0;
+    }
+    return tau_sum;
+}
+
+Vector ErrorExperienceHeuristic::operator()(const Matrix& X, const std::vector<const Rule*>& subpopulation,
+                                            bool cache, const MixingOptions& options) const {
+    if (task.is_classification()) throw std::logic_error("mixing: classification models predict probabilities");
+    const size_t n = X.rows;
+    Vector pred(n, 0.0);
+    const Vector tau_sum = accumulate(X, subpopulation, cache, options,
+                                      [&](size_t i, const Rule& r, double tau, size_t k, const double* x) {
+                                          pred[i] += tau * (x ? r.predict_row(x) : r.pred[k]);
+                                      });
     // A constant default rule (zero, mean) stays constant for non-finite inputs (0 * NaN would be NaN).
     const bool constant_default = default_rule && is_constant(*default_rule);
     for (size_t i = 0; i < n; ++i) {
@@ -64,11 +82,35 @@ Vector ErrorExperienceHeuristic::operator()(const Matrix& X, const std::vector<c
         else if (cache) pred[i] = default_rule->pred[i];
         else pred[i] = constant_default ? default_rule->model.intercept : default_rule->predict_row(X.row(i));
     }
-    if (matched) {
-        matched->resize(n);
-        for (size_t i = 0; i < n; ++i) (*matched)[i] = tau_sum[i] > 0.0 ? 1 : 0;
-    }
     return pred;
+}
+
+Matrix ErrorExperienceHeuristic::predict_proba(const Matrix& X, const std::vector<const Rule*>& subpopulation,
+                                               bool cache, const MixingOptions& options) const {
+    if (!task.is_classification() || task.n_classes < 1)
+        throw std::logic_error("mixing: predict_proba needs a classification task");
+    const size_t n = X.rows, K = task.n_classes;
+    Matrix P(n, K, 0.0);
+    for (const Rule* r : subpopulation)
+        if (r->proba.size() != K) throw std::logic_error("mixing: rule is not a classification rule for this task");
+    const Vector tau_sum = accumulate(X, subpopulation, cache, options,
+                                      [&](size_t i, const Rule& r, double tau, size_t, const double*) {
+                                          double* p = P.row(i);
+                                          for (size_t c = 0; c < K; ++c) p[c] += tau * r.proba[c];
+                                      });
+    // The default rule is constant (class frequencies or uniform); none: uniform.
+    if (default_rule && default_rule->proba.size() != K)
+        throw std::logic_error("mixing: default rule is not a classification rule for this task");
+    const Vector uniform(K, 1.0 / static_cast<double>(K));
+    const Vector& fallback = default_rule ? default_rule->proba : uniform;
+    for (size_t i = 0; i < n; ++i) {
+        double* p = P.row(i);
+        if (tau_sum[i] > 0.0)
+            for (size_t c = 0; c < K; ++c) p[c] /= tau_sum[i];
+        else
+            for (size_t c = 0; c < K; ++c) p[c] = fallback[c];
+    }
+    return P;
 }
 
 void ErrorExperienceHeuristic::write_params(Config& cfg, const std::string& prefix) const {
@@ -112,12 +154,23 @@ std::vector<const Rule*> Solution::subpopulation() const {
 Vector Solution::predict(const Matrix& X, bool cache, std::vector<uint8_t>* matched) const {
     MixingOptions options;
     options.matched = matched;
+    if (mixing->task.is_classification())
+        return argmax_rows(mixing->predict_proba(X, subpopulation(), cache, options));
     return (*mixing)(X, subpopulation(), cache, options);
+}
+
+Matrix Solution::predict_proba(const Matrix& X, bool cache, std::vector<uint8_t>* matched) const {
+    MixingOptions options;
+    options.matched = matched;
+    return mixing->predict_proba(X, subpopulation(), cache, options);
 }
 
 Solution& Solution::fit(const Matrix& X, const Vector& y) {
     const Vector pred = predict(X, /*cache=*/true);
-    error = std::max(mean_squared_error(y, pred), 1e-4);
+    // Classification: 1 - balanced accuracy (see task.hpp); same floor as the MSE.
+    error = mixing->task.is_classification()
+                ? std::max(1.0 - balanced_accuracy(y, pred, mixing->task.n_classes), 1e-4)
+                : std::max(mean_squared_error(y, pred), 1e-4);
     input_size = genome.size();
     complexity = static_cast<size_t>(std::count_if(genome.begin(), genome.end(), [](uint8_t g) { return g != 0; }));
     if (fitness_fn->is_multi_objective()) {

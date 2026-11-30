@@ -71,7 +71,8 @@ void SupRB::record(const Vector& y, size_t requested, size_t accepted, double rd
         r.complexity = el->complexity;
         if (el->fitness_fn && el->fitness_fn->is_multi_objective()) r.objectives = el->objectives;
         else r.fitness = el->fitness;
-        if (y_variance_ > 0.0) r.training_score = 1.0 - el->error / y_variance_;
+        if (task_.is_classification()) r.training_score = 1.0 - el->error;
+        else if (y_variance_ > 0.0) r.training_score = 1.0 - el->error / y_variance_;
 
         // Coverage = share of training samples matched by at least one selected rule
         // (union of the rules' match bitsets); volume is relative to the input space.
@@ -113,6 +114,19 @@ SupRB& SupRB::fit(const Matrix& X, const Vector& y) {
     if (X.rows > std::numeric_limits<uint32_t>::max())
         throw std::invalid_argument("SupRB::fit: too many samples (match sets use 32-bit indices)");
     bounds_policy().validate();  // fail early rather than at the first predict()
+    task_ = task;
+    if (task.is_classification()) {
+        if (!task_.n_classes) {
+            double max_code = 0.0;
+            for (double v : y)
+                if (v > max_code && std::isfinite(v)) max_code = v;
+            task_.n_classes = max_code < 4294967295.0 ? static_cast<uint32_t>(max_code) + 1 : 0;
+        }
+        if (task_.n_classes < 2) throw std::invalid_argument("SupRB::fit: classification needs at least 2 classes");
+        check_class_codes(y, task_.n_classes, "SupRB::fit");
+        if (default_rule == DefaultRule::Linear)
+            throw std::invalid_argument("SupRB::fit: default_rule 'linear' is not available for classification");
+    }
 
     // Graceful-exit state (mirrors the Python placeholder elitist).
     early_stopping_counter_ = 0;
@@ -163,9 +177,11 @@ SupRB& SupRB::fit(const Matrix& X, const Vector& y) {
                                                                          : std::make_shared<const Bounds>(estimate_bounds(X));
 
     // The default rule is fitted once on all training data; every solution mixes it in.
+    if (rule_discovery->init) rule_discovery->init->n_classes = task_.n_classes;
     default_rule_ = make_default_rule(default_rule, X, y, schema_, input_space_,
-                                      rule_discovery->init ? rule_discovery->init->model.alpha : 0.01);
+                                      rule_discovery->init ? rule_discovery->init->model.alpha : 0.01, task_.n_classes);
     solution_composition->init->mixing->default_rule = default_rule_;
+    solution_composition->init->mixing->task = task_;
 
     // Fresh pool; solutions and optimizers refer to it by pointer.
     pool_ = std::make_shared<Pool>();
@@ -215,7 +231,7 @@ SupRB& SupRB::fit(const Matrix& X, const Vector& y) {
                 std::ostringstream os;
                 os << "Statistics: {'error': " << format_double_python(el->error) << ", 'fitness': " << fitness_str(*el)
                    << ", 'complexity': " << el->complexity << ", 'score': "
-                   << format_double_python(r2_score(y, el->predict(X, /*cache=*/true))) << ", 'pool': " << pool_->size()
+                   << format_double_python(training_score(y, el->predict(X, /*cache=*/true))) << ", 'pool': " << pool_->size()
                    << '}';
                 log(os.str(), 2);
             }
@@ -263,7 +279,7 @@ SupRB& SupRB::fit(const Matrix& X, const Vector& y) {
     }
 
     if (verbose >= 1)
-        std::cout << "Final training score: " << format_double_python(r2_score(y, elitist_.predict(X, true)))
+        std::cout << "Final training score: " << format_double_python(training_score(y, elitist_.predict(X, true)))
                   << " (error " << format_double_python(elitist_.error) << ", complexity " << elitist_.complexity
                   << ", pool size " << pool_->size() << ")" << std::endl;
     return *this;
@@ -348,7 +364,24 @@ SchemaPtr SupRB::make_schema(const Matrix& X) const {
     return std::make_shared<const FeatureSchema>(X.cols, categorical_features, k, unknown_category);
 }
 
-Vector SupRB::predict(const Matrix& X, PredictionReport* report) const {
+double SupRB::training_score(const Vector& y, const Vector& pred) const {
+    return task_.is_classification() ? balanced_accuracy(y, pred, task_.n_classes) : r2_score(y, pred);
+}
+
+Matrix SupRB::predict_proba(const Matrix& X, PredictionReport* report) const {
+    if (!task_.is_classification()) throw std::logic_error("SupRB::predict_proba: the model is not a classifier");
+    Matrix P;
+    if (is_error_) {
+        predict(X, report);  // validation and report
+        return Matrix(X.rows, task_.n_classes, 1.0 / static_cast<double>(task_.n_classes));
+    }
+    predict_impl(X, report, &P);
+    return P;
+}
+
+Vector SupRB::predict(const Matrix& X, PredictionReport* report) const { return predict_impl(X, report, nullptr); }
+
+Vector SupRB::predict_impl(const Matrix& X, PredictionReport* report, Matrix* proba) const {
     if (!is_fitted_) throw std::logic_error("SupRB::predict: model is not fitted");
     if (X.cols != n_features_in_)
         throw std::invalid_argument("SupRB::predict: X has " + std::to_string(X.cols) + " features, expected " +
@@ -362,7 +395,7 @@ Vector SupRB::predict(const Matrix& X, PredictionReport* report) const {
         return Vector(X.rows, 0.0);
     }
     return predict_with_report(*elitist_.mixing, elitist_.subpopulation(), X, *input_space_, schema_.get(),
-                               bounds_policy(), report, print_warnings);
+                               bounds_policy(), report, print_warnings, proba);
 }
 
 Config SupRB::get_config() const {

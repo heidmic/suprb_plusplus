@@ -1,0 +1,86 @@
+# Python package suprb_cpp: builds the extension with `pip install .` (setup.py,
+# not CMake) and runs python/tests. The C++ tests run in cmake-multi-platform.yml.
+name: Python
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+    inputs:
+      suprb_ref:
+        description: "Commit (full hash), tag or branch of heidmic/suprb for the interop job"
+        required: true
+        default: "f58e1eb999a689a7dadfa8442ada6ec1f4dd7e5e"
+
+jobs:
+  test:
+    name: pytest (${{ matrix.runner || matrix.os }}, Python ${{ matrix.python }}${{ matrix.deps && format(', {0} deps', matrix.deps) || '' }})
+    runs-on: ${{ matrix.runner || matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.9", "3.14"]
+        include:
+          # setup-python has a Linux x64 build of 3.9 for Ubuntu 24.04, not 26.04.
+          - os: ubuntu-latest
+            python: "3.9"
+            runner: ubuntu-24.04
+          # Oldest supported Python with the lower bounds from pyproject.toml.
+          - python: "3.9"
+            deps: minimum
+            pins: "numpy==1.20.3 scikit-learn==1.6.0"
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: actions/setup-python@v5
+      with:
+        python-version: ${{ matrix.python }}
+
+    - name: Install
+      shell: bash
+      run: |
+        python -m pip install --upgrade pip
+        python -m pip install ${{ matrix.pins }} ".[test]"
+        python -m pip list
+
+    - name: Test
+      run: python -m pytest python/tests -ra
+
+  # Compatibility with the Python reference (heidmic/suprb). Manual only: the
+  # reference is a moving master branch and not on PyPI. Installed with its own
+  # pins (Python ==3.12.11, scikit-learn 1.7.0, ...); missing or unusable
+  # reference fails instead of skipping.
+  interop:
+    if: github.event_name == 'workflow_dispatch'
+    name: interop (suprb ${{ inputs.suprb_ref }})
+    runs-on: ubuntu-24.04  # Matches the pinned Python 3.12.11 build.
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: actions/checkout@v4
+      with:
+        repository: heidmic/suprb
+        ref: ${{ inputs.suprb_ref }}
+        path: suprb-reference
+
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12.11"
+
+    - name: Install
+      run: |
+        python -m pip install --upgrade pip
+        python -m pip install ./suprb-reference
+        python -m pip install ".[test]"
+        python -m pip list
+        git -C suprb-reference log -1 --format="suprb reference at %H (%cs)"
+
+    - name: Test
+      env:
+        SUPRB_REQUIRE_REFERENCE: "1"
+      run: python -m pytest python/tests -ra

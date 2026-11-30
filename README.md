@@ -2,7 +2,9 @@
 
 C++17 implementation of the **Supervised Rule-based Learning System (SupRB)** following
 Heider et al. (2023) and the dissertation of M. Heider (2025). The Python
-implementation <https://github.com/heidmic/suprb> (version 1.0.15) served as the reference.
+implementation <https://github.com/heidmic/suprb> served as the reference (originally
+version 1.0.15; compatibility is now tested against its `master` branch, see
+[Compatibility with Python](#compatibility-with-python)).
 
 SupRB alternates between two independent optimizers:
 
@@ -171,6 +173,30 @@ Both parameters only affect `predict` and may be changed after `fit`;
 are not affected (see `unknown_category`). `oob_tolerance = 0` reproduces the
 Python reference.
 
+### Classification
+
+`model.task = Task::classification()` (C++ extension, `task.hpp`) makes
+SupRB a classifier. `y` then holds class codes `0..k-1`, and `Task::n_classes`
+sets `k` (`0` = largest code + 1). Matching, rule discovery and solution
+composition stay the same. Three things change:
+
+- **Local model**: a rule predicts the class frequencies of its match set (`Rule::proba`).
+- **Rule error**: the Brier score of these frequencies on the match set. It
+  takes the role of the MSE in the rule fitness, the mixing weights and the
+  acceptance (`Variance`: Brier ≤ `(1 − 1/k) / beta`, i.e. clearly better than
+  uniform probabilities).
+- **Solution error**: `1 − balanced accuracy` of the mixed prediction, so the
+  elitist and the Pareto front are chosen by a metric that is insensitive to
+  class imbalance. `history()[i].training_score` is the balanced accuracy.
+
+`predict` returns class codes (argmax, ties to the smallest code) and
+`predict_proba(X, report)` returns the mixed class probabilities
+(`n_samples × k`). For the default rule, `Zero` predicts uniform probabilities
+and `Mean` the training class frequencies; `Linear` is rejected. JSON files of
+classifiers carry a top-level `"task"` entry, and their rules store
+`"class_proba_"` instead of a Ridge model. Regression files are unchanged, and
+the Python reference cannot load classifiers.
+
 ### Categorical features
 
 Categorical columns contain integer codes `0..k-1` (e.g. from
@@ -267,6 +293,8 @@ The package `suprb_cpp` is a drop-in replacement for `suprb.SupRB` with a C++ ba
 same parameters, defaults and module paths (`suprb.X.Y` → `suprb_cpp.X.Y`).
 
 ### Installation
+
+Requires Python ≥ 3.9, scikit-learn ≥ 1.6 and NumPy ≥ 1.20.
 
 ```sh
 pip install .              # builds the extension suprb_cpp._core (pybind11, requires a C++17 compiler)
@@ -369,6 +397,15 @@ model.pareto_front_      # SPEA2 only, otherwise None
 - **Out-of-bounds inputs**: `SupRB(oob_tolerance=0.005, out_of_bounds="default"
   | "clamp" | "extrapolate")`, see [above](#inputs-outside-the-input-space).
   Read at predict time, so `set_params` after `fit` (or after loading) works.
+- **Classification**: `SupRBClassifier` (same parameters as `SupRB`, see
+  [above](#classification)) accepts any labels (`classes_`), returns them from
+  `predict`, and adds `predict_proba` / `predict_log_proba`. `score` is the
+  accuracy. sklearn treats it as a classifier, so `cross_val_score` stratifies,
+  and scorers such as `balanced_accuracy` or `neg_log_loss` work.
+  `default_rule=None` (the default) means `"mean"` for classification and
+  `"zero"` for regression. `suprb_cpp.json.load` returns classifiers as
+  `SupRBClassifier`. `SupRB` itself stays a regressor (`SupRBRegressor` is the
+  same class) and treats integer labels as numbers.
 - **Categorical features** (see [above](#categorical-features)):
   ```python
   from sklearn.compose import ColumnTransformer
@@ -431,6 +468,15 @@ and GA; `--spea2` and `--ns` select the alternatives.
 
 ## Compatibility with Python
 
+Compatibility is tested against the `master` branch of
+<https://github.com/heidmic/suprb>, last at commit `f58e1eb` (2026-11-30).
+The Python package reports version 1.0.15 regardless of the commit and is not
+on PyPI, so the commit is the reference. Everything in this section applies to
+the **baseline**: regression, numerical features, the zero default rule and the
+default out-of-bounds settings. Models that use an extension (default rule
+`mean`/`linear`, categorical features, classification) are written in an
+extended format that the Python package cannot load.
+
 - **JSON format**: `json::dump` produces output byte-identical to
   `suprb.json.dump()` (same key order, separators, float representation,
   class names `class:suprb....`, including `matching_type__bounds`). As in Python,
@@ -442,15 +488,33 @@ and GA; `--spea2` and `--ns` select the alternatives.
   (including Python reference files) load with the C++ defaults, i.e. with
   the 0.5 % tolerance. For reference-identical predictions set
   `LoadedModel::bounds_policy.tolerance = 0` (Python: `oob_tolerance=0`).
-- **Verified in both directions**: Models trained in C++ load in Python and
-  vice versa. Predictions agree up to floating-point rounding
-  (max. deviation 6.7e-16 C++→Python, 8.9e-16 Python→C++). The fixture is located in
-  `tests/data/` (`python_model.json`, `python_X.csv`, `python_pred.csv`).
-- **Known bug in the Python loader**: `suprb.json.load()` (1.0.15) fails while
-  reconstructing the estimator with
+- **Loading in both directions** (as of `f58e1eb`): Models trained in C++ load
+  in Python and vice versa. Predictions agree up to floating-point rounding
+  (max. deviation 8.9e-16 C++→Python, 6.7e-16 Python→C++ for a Python model
+  with 23 rules on Friedman #1).
+- **Tests**: `test_reference_objects_and_python_load` in
+  `python/tests/test_sklearn.py` checks C++→Python, also for a file with an
+  empty pool (both predict 0). It is skipped if `suprb` is not installed;
+  with `SUPRB_REQUIRE_REFERENCE=1` it fails instead. In CI it runs only in the
+  manually triggered `interop` job of `.github/workflows/python.yml`
+  (*Run workflow*, input `suprb_ref`, default `f58e1eb`), which installs the
+  reference with its own pins on Python 3.12.11. The
+  fixture in `tests/data/` (`python_model.json`, `python_X.csv`,
+  `python_pred.csv`) was written by an earlier Python version; `test_suprb`
+  checks that C++ reproduces its predictions.
+- **Older Python versions**: Before `f58e1eb` (heidmic/suprb#217),
+  `suprb.json.load()` fails with
   `NPoint.__init__() got an unexpected keyword argument 'crossover_rate'`,
-  even for files written by Python itself. The cause is the Python
-  configuration, not the C++ format.
+  even for files written by Python itself. The interop test is then skipped.
+- **Installing the Python package next to `suprb_cpp`**: The Python `master`
+  pins `python_requires ==3.12.11` and exact versions (e.g. scikit-learn
+  1.7.0), so a plain install would replace scikit-learn in the environment
+  (the CI job does exactly that, in a fresh environment). To keep an existing
+  environment as it is:
+  ```sh
+  pip install tqdm matplotlib pandas
+  pip install --no-deps --ignore-requires-python "git+https://github.com/heidmic/suprb@f58e1eb999a689a7dadfa8442ada6ec1f4dd7e5e"
+  ```
 
 ## Differences from the Python implementation
 
@@ -480,6 +544,7 @@ and GA; `--spea2` and `--ns` select the alternatives.
 - **sklearn API only in Python**: The C++ class has `fit`/`predict` and
   `get_config()`; `get_params`/`set_params` and pipeline integration are provided
   by the Python package `suprb_cpp`.
+- **Classification** is a C++ extension; the Python reference only does regression.
 - **Optimizers not ported**: Of the Python optimizers, RS, ABC, ACO,
   GWO, NSGA-II/III, PSO, SAGA and TS are missing. Using them from Python raises `ValueError`.
 
@@ -489,23 +554,34 @@ and GA; `--spea2` and `--ns` select the alternatives.
 
 | | R² | Rules | Runtime |
 |---|---|---|---|
-| Python 1.0.15 | 0.8837 | 27 | 164.9 s |
+| Python (1.0.15, earlier state) | 0.8837 | 27 | 164.9 s |
 | C++ | 0.8806 | 24 | 2.8 s |
 
 The Python version ran concurrently on the same 2-core machine, so the
 runtimes are only a rough indication. With seed 1, C++ reaches
-R² 0.8944 with 19 rules.
+R² 0.8944 with 19 rules. The Python run used an earlier state of the
+repository and has not been repeated against `f58e1eb`.
 
 ## Tested
 
 - g++ 13.3 with Make and CMake/ctest, no warnings with `-Wall -Wextra -Wpedantic`
 - AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer without findings
 - Line coverage C++ (`make coverage`, gcovr) 95 %, Python package 97 %
-- Python 3.12, scikit-learn 1.9.1, pybind11 3.1.0: `pip install .`, `python/tests`
-  79 passed, 1 skipped (the known bug in the Python loader; without
-  `suprb` installed, both interop tests are skipped),
-  `sklearn.utils.estimator_checks.check_estimator` 48 passed, 2 skipped
-  (non-determinism tag, Array API)
+- Python 3.12.3, scikit-learn 1.9.1, pybind11 3.1.0: `pip install .`,
+  `python/tests` 110 passed with `suprb` at `f58e1eb` (without `suprb`
+  installed, the two interop cases are skipped),
+  `sklearn.utils.estimator_checks.check_estimator` for `SupRB` 48 passed,
+  for `SupRBClassifier` 51 passed, 2 skipped each (non-determinism tag,
+  Array API)
+- The same `python/tests` with the versions the Python `master` pins
+  (scikit-learn 1.7.0, pandas 2.3.0, pytest 8.4.1; Python 3.12.3 instead of
+  3.12.11): 110 passed
+- Locally reproduced Linux jobs of `.github/workflows/python.yml` (Windows
+  jobs not run): Python 3.9.25 with the lower bounds (NumPy 1.20.3,
+  scikit-learn 1.6.0) and Python 3.14.10 (scikit-learn 1.9.1, NumPy 2.5.5),
+  108 passed, 2 skipped each; `interop` job on Python 3.12.11 with `suprb`
+  installed from `f58e1eb` with its pins, `SUPRB_REQUIRE_REFERENCE=1`:
+  110 passed. scikit-learn 1.5.2 fails at import (`validate_data`).
 
 **Not tested**: clang/libc++ and MSVC, including the portable
 fallback path in `random.hpp` that works without `__int128`.
@@ -524,6 +600,7 @@ tests/           test_suprb.cpp, test_components.cpp, test_categorical.cpp + Pyt
 python/src/      pybind11 bindings (bindings.cpp → suprb_cpp._core)
 python/suprb_cpp/  sklearn interface, components, JSON
 python/tests/    pytest suite
+.github/workflows/  cmake-multi-platform.yml (C++, ctest), python.yml (pip install + pytest)
 pyproject.toml, setup.py   pip build
 ```
 
