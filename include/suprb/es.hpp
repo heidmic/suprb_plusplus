@@ -9,7 +9,8 @@ namespace suprb::rd {
 ///
 /// One ES run per new rule; runs are independent and executed in parallel when
 /// n_jobs > 1 (each run has its own pre-spawned random stream, so results do
-/// not depend on n_jobs).
+/// not depend on n_jobs). Initial and mutated rules must cover the chosen origin;
+/// a configured constraint that excludes it is an error.
 ///
 ///  ','  replace the parent by the best child in every generation
 ///  '+'  the parent competes with its children
@@ -26,8 +27,8 @@ struct ES1xLambda : RuleDiscovery {
 
     std::vector<RulePtr> optimize(const Matrix& X, const Vector& y, size_t n_rules) override;
 
-    /// Evolve a single rule starting from `initial_rule`.
-    RulePtr optimize_single(const Matrix& X, const Vector& y, RulePtr initial_rule, Rng& rng) const;
+    /// Constrain and fit the start rule, then evolve it without losing its original point.
+    RulePtr optimize_single(const Matrix& X, const Vector& y, RulePtr initial_rule, Vector origin, Rng& rng) const;
 
     std::string class_name() const override { return "suprb.optimizer.rule.es.es.ES1xLambda"; }
     RuleMutation* rule_mutation() const override { return mutation.get(); }

@@ -164,11 +164,7 @@ void Rule::init_categories(const SchemaPtr& s, const double* x) {
     if (!s) return;
     for (size_t p = 0; p < s->n_categorical(); ++p) {
         CategoryMask m(s->cardinality[p]);
-        // Origins are training samples (or uniform draws in the bounding box): round to the nearest code.
-        double v = x[s->categorical[p]];
-        if (!std::isfinite(v)) v = 0.0;
-        const double hi = static_cast<double>(s->cardinality[p] - 1);
-        m.set(static_cast<uint32_t>(std::clamp(std::round(v), 0.0, hi)));
+        m.set(s->origin_code(p, x[s->categorical[p]]));
         categories.push_back(std::move(m));
     }
 }
