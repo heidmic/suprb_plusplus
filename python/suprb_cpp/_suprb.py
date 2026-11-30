@@ -387,7 +387,9 @@ class _BaseSupRB(BaseEstimator):
 
     def __sklearn_tags__(self):
         tags = super().__sklearn_tags__()
-        tags.non_deterministic = True
+        # Unlike the Python reference, no non_deterministic tag: with a fixed
+        # random_state the result is reproducible (also independent of n_jobs),
+        # so scikit-learn runs its consistency and invariance checks.
         if tags.regressor_tags is not None:
             tags.regressor_tags.poor_score = True
         if tags.classifier_tags is not None:

@@ -544,6 +544,11 @@ extended format that the Python package cannot load.
 - **sklearn API only in Python**: The C++ class has `fit`/`predict` and
   `get_config()`; `get_params`/`set_params` and pipeline integration are provided
   by the Python package `suprb_cpp`.
+- **sklearn tags**: Unlike Python, `SupRB` does not set the
+  `non_deterministic` tag, because a fixed `random_state` gives a
+  reproducible model. scikit-learn's estimator checks therefore also run
+  `check_pipeline_consistency`, `check_methods_sample_order_invariance` and
+  `check_methods_subset_invariance`.
 - **Classification** is a C++ extension; the Python reference only does regression.
 - **Optimizers not ported**: Of the Python optimizers, RS, ABC, ACO,
   GWO, NSGA-II/III, PSO, SAGA and TS are missing. Using them from Python raises `ValueError`.
@@ -573,15 +578,17 @@ repository and has not been repeated against `f58e1eb`.
   `SupRBClassifier` (`test_estimator_checks.py`); their number depends on the
   scikit-learn version:
   - Python 3.9.25, lower bounds NumPy 1.20.3, scikit-learn 1.6.0:
-    207 passed, 4 skipped
-  - Python 3.14.10, scikit-learn 1.9.1, NumPy 2.5.5: 207 passed, 6 skipped
+    213 passed, 2 skipped
+  - Python 3.14.10, scikit-learn 1.9.1, NumPy 2.5.5: 213 passed, 4 skipped
   - Python 3.12.11 with `suprb` installed from `f58e1eb` with its pins
     (scikit-learn 1.7.0, pandas 2.3.0, pytest 8.4.1),
-    `SUPRB_REQUIRE_REFERENCE=1`: 211 passed, 2 skipped
-  - Skipped: the two interop cases without `suprb`; one estimator check per
-    estimator because of the `non_deterministic` tag; with scikit-learn 1.9
+    `SUPRB_REQUIRE_REFERENCE=1`: 217 passed
+  - Skipped: the two interop cases without `suprb`; with scikit-learn 1.9
     two Array API checks (`SCIPY_ARRAY_API` not set)
   - scikit-learn 1.5.2 fails at import (`validate_data`)
+  - `check_estimator` with default parameters (scikit-learn 1.9.1, run by
+    hand): `SupRB` 51 passed, `SupRBClassifier` 54 passed, 1 skipped each
+    (Array API)
 
 **Not tested**: clang/libc++ and MSVC, including the portable
 fallback path in `random.hpp` that works without `__int128`.
