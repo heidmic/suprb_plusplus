@@ -24,6 +24,10 @@ jobs:
         os: [ubuntu-latest, windows-latest]
         python: ["3.9", "3.14"]
         include:
+          # setup-python has a Linux x64 build of 3.9 for Ubuntu 24.04, not 26.04.
+          - os: ubuntu-latest
+            python: "3.9"
+            runner: ubuntu-24.04
           # Oldest supported Python with the lower bounds from pyproject.toml.
           - python: "3.9"
             deps: minimum
