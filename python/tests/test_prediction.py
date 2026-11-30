@@ -190,9 +190,12 @@ def test_default_rule_training_message(data, caplog):
 
 def test_default_rule_validation(data):
     X, y = data
-    for bad in ("median", None, 0):
+    for bad in ("median", "", 0):
         with pytest.raises(ValueError, match="default_rule"):
             small(default_rule=bad).fit(X, y)
+    # None: "zero" for regression, as the reference
+    m = small(default_rule=None).fit(X, y)
+    np.testing.assert_array_equal(m.default_rule_.predict(X), 0.0)
 
 
 def test_default_rule_view_for_files_without_one(data):

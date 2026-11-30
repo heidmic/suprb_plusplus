@@ -73,7 +73,8 @@ struct Matching : RouletteWheelOrigin {
     std::string class_name() const override { return "suprb.optimizer.rule.origin.Matching"; }
 };
 
-/// Examples with a higher squared error of the elitist are more likely (default).
+/// Examples with a higher squared error of the elitist are more likely (default;
+/// classification: per-sample Brier score of the mixed class probabilities).
 struct SquaredError : RouletteWheelOrigin {
     using RouletteWheelOrigin::RouletteWheelOrigin;
     Vector weights(const std::vector<const Rule*>&, const Matrix&, const Vector&, const Solution&) const override;
@@ -96,6 +97,7 @@ struct RuleInit : Component {
     std::shared_ptr<RuleFitness> fitness;
     Ridge model;  // prototype of the local model
     SchemaPtr schema;  // set by SupRB::fit (null: all features numeric)
+    uint32_t n_classes = 0;  // set by SupRB::fit (> 0: classification rules)
 };
 
 /// Both bounds equal the mean (default for ES).
@@ -283,6 +285,8 @@ struct MaxError : RuleAcceptance {
 
 /// Accept if error <= mean(y_matched^2) / beta, i.e. the rule beats the
 /// constant zero model on its match set (targets are assumed standardised).
+/// Classification: error (Brier score) <= (1 - 1/k) / beta, i.e. the rule beats
+/// uniform class probabilities (with beta = 1 every non-empty rule does).
 struct Variance : RuleAcceptance {
     explicit Variance(double beta = 1.0) : beta(beta) {}
     bool operator()(const Rule&, const Matrix&, const Vector&) const override;

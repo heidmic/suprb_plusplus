@@ -82,14 +82,27 @@ Vector Matching::weights(const std::vector<const Rule*>& subgroup, const Matrix&
 
 Vector SquaredError::weights(const std::vector<const Rule*>&, const Matrix& X, const Vector& y,
                              const Solution& elitist) const {
-    Vector pred;
-    if (use_elitist) {
-        pred = elitist.predict(X, /*cache=*/true);
-    } else {
-        Solution all = elitist.with_genome(std::vector<uint8_t>(elitist.pool->size(), 1));
-        pred = all.predict(X, /*cache=*/true);
+    Solution all_rules;
+    const Solution* sol = &elitist;
+    if (!use_elitist) {
+        all_rules = elitist.with_genome(std::vector<uint8_t>(elitist.pool->size(), 1));
+        sol = &all_rules;
     }
     Vector w(X.rows);
+    if (sol->mixing->task.is_classification()) {
+        // Per-sample Brier score of the mixed class probabilities.
+        const Matrix P = sol->predict_proba(X, /*cache=*/true);
+        for (size_t i = 0; i < X.rows; ++i) {
+            double s = 0.0;
+            for (size_t k = 0; k < P.cols; ++k) {
+                const double d = P(i, k) - (static_cast<double>(k) == y[i] ? 1.0 : 0.0);
+                s += d * d;
+            }
+            w[i] = s;
+        }
+        return w;
+    }
+    const Vector pred = sol->predict(X, /*cache=*/true);
     for (size_t i = 0; i < X.rows; ++i) w[i] = (pred[i] - y[i]) * (pred[i] - y[i]);
     return w;
 }
@@ -107,6 +120,7 @@ RulePtr RuleInit::operator()(Rng& rng, const Vector* mean) const {
     Bounds b(m.size());
     sample_bounds(b, m, rng);
     auto rule = std::make_shared<Rule>(std::move(b), bounds, Ridge(model.alpha, model.fit_intercept), fitness);
+    rule->n_classes = n_classes;
     if (schema) rule->init_categories(schema, m.data());
     return rule;
 }
@@ -295,6 +309,9 @@ bool MaxError::operator()(const Rule& rule, const Matrix&, const Vector&) const 
 
 bool Variance::operator()(const Rule& rule, const Matrix&, const Vector& y) const {
     if (rule.experience < 1 || rule.match_idx.empty()) return false;
+    // Classification: the no-information model is the uniform distribution
+    // (Brier score 1 - 1/k on any match set).
+    if (rule.n_classes) return rule.error <= (1.0 - 1.0 / static_cast<double>(rule.n_classes)) / beta;
     double s = 0.0;
     for (uint32_t i : rule.match_idx) s += y[i] * y[i];
     const double default_error = s / (static_cast<double>(rule.match_idx.size()) * beta);

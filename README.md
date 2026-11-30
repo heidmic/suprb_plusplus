@@ -171,6 +171,30 @@ Both parameters only affect `predict` and may be changed after `fit`;
 are not affected (see `unknown_category`). `oob_tolerance = 0` reproduces the
 Python reference.
 
+### Classification
+
+`model.task = Task::classification()` (C++ extension, `task.hpp`) makes
+SupRB a classifier. `y` then holds class codes `0..k-1`, and `Task::n_classes`
+sets `k` (`0` = largest code + 1). Matching, rule discovery and solution
+composition stay the same. Three things change:
+
+- **Local model**: a rule predicts the class frequencies of its match set (`Rule::proba`).
+- **Rule error**: the Brier score of these frequencies on the match set. It
+  takes the role of the MSE in the rule fitness, the mixing weights and the
+  acceptance (`Variance`: Brier ≤ `(1 − 1/k) / beta`, i.e. clearly better than
+  uniform probabilities).
+- **Solution error**: `1 − balanced accuracy` of the mixed prediction, so the
+  elitist and the Pareto front are chosen by a metric that is insensitive to
+  class imbalance. `history()[i].training_score` is the balanced accuracy.
+
+`predict` returns class codes (argmax, ties to the smallest code) and
+`predict_proba(X, report)` returns the mixed class probabilities
+(`n_samples × k`). For the default rule, `Zero` predicts uniform probabilities
+and `Mean` the training class frequencies; `Linear` is rejected. JSON files of
+classifiers carry a top-level `"task"` entry, and their rules store
+`"class_proba_"` instead of a Ridge model. Regression files are unchanged, and
+the Python reference cannot load classifiers.
+
 ### Categorical features
 
 Categorical columns contain integer codes `0..k-1` (e.g. from
@@ -369,6 +393,15 @@ model.pareto_front_      # SPEA2 only, otherwise None
 - **Out-of-bounds inputs**: `SupRB(oob_tolerance=0.005, out_of_bounds="default"
   | "clamp" | "extrapolate")`, see [above](#inputs-outside-the-input-space).
   Read at predict time, so `set_params` after `fit` (or after loading) works.
+- **Classification**: `SupRBClassifier` (same parameters as `SupRB`, see
+  [above](#classification)) accepts any labels (`classes_`), returns them from
+  `predict`, and adds `predict_proba` / `predict_log_proba`. `score` is the
+  accuracy. sklearn treats it as a classifier, so `cross_val_score` stratifies,
+  and scorers such as `balanced_accuracy` or `neg_log_loss` work.
+  `default_rule=None` (the default) means `"mean"` for classification and
+  `"zero"` for regression. `suprb_cpp.json.load` returns classifiers as
+  `SupRBClassifier`. `SupRB` itself stays a regressor (`SupRBRegressor` is the
+  same class) and treats integer labels as numbers.
 - **Categorical features** (see [above](#categorical-features)):
   ```python
   from sklearn.compose import ColumnTransformer
@@ -480,6 +513,7 @@ and GA; `--spea2` and `--ns` select the alternatives.
 - **sklearn API only in Python**: The C++ class has `fit`/`predict` and
   `get_config()`; `get_params`/`set_params` and pipeline integration are provided
   by the Python package `suprb_cpp`.
+- **Classification** is a C++ extension; the Python reference only does regression.
 - **Optimizers not ported**: Of the Python optimizers, RS, ABC, ACO,
   GWO, NSGA-II/III, PSO, SAGA and TS are missing. Using them from Python raises `ValueError`.
 
@@ -502,10 +536,11 @@ R² 0.8944 with 19 rules.
 - AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer without findings
 - Line coverage C++ (`make coverage`, gcovr) 95 %, Python package 97 %
 - Python 3.12, scikit-learn 1.9.1, pybind11 3.1.0: `pip install .`, `python/tests`
-  79 passed, 1 skipped (the known bug in the Python loader; without
+  109 passed, 1 skipped (the known bug in the Python loader; without
   `suprb` installed, both interop tests are skipped),
-  `sklearn.utils.estimator_checks.check_estimator` 48 passed, 2 skipped
-  (non-determinism tag, Array API)
+  `sklearn.utils.estimator_checks.check_estimator` for `SupRB` 48 passed,
+  for `SupRBClassifier` 51 passed, 2 skipped each (non-determinism tag,
+  Array API)
 
 **Not tested**: clang/libc++ and MSVC, including the portable
 fallback path in `random.hpp` that works without `__int128`.

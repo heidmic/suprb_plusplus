@@ -87,9 +87,11 @@ struct MixingModel;
 
 /// Prediction path shared by SupRB::predict and json::LoadedModel::predict:
 /// applies `policy`, mixes `rules`, fills `report` (if given) and, with
-/// `print_warnings`, writes its summary to stderr.
+/// `print_warnings`, writes its summary to stderr. Classification
+/// (mixing.task): returns the class codes and, if `proba` is given, stores the
+/// class probabilities there.
 Vector predict_with_report(const MixingModel& mixing, const std::vector<const Rule*>& rules, const Matrix& X,
                            const Bounds& input_space, const FeatureSchema* schema, const BoundsPolicy& policy,
-                           PredictionReport* report, bool print_warnings);
+                           PredictionReport* report, bool print_warnings, Matrix* proba = nullptr);
 
 }  // namespace suprb

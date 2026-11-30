@@ -9,7 +9,9 @@ from sklearn.linear_model import Ridge
 
 from . import _core
 from ._components import registry
-from ._suprb import SupRB
+import numpy as np
+
+from ._suprb import SupRB, SupRBClassifier
 
 __all__ = ["dump", "load", "dumps", "loads"]
 
@@ -58,8 +60,21 @@ def _params_from_config(config: dict) -> dict:
 
 
 def loads(text: str) -> SupRB:
+    """Classification models (top-level ``"task"``) come back as ``SupRBClassifier``."""
     model = _core.Model.from_json(text)
-    est = SupRB(**_params_from_config(json.loads(text)["config"]))
+    doc = json.loads(text)
+    params = _params_from_config(doc["config"])
+    # No entry means the reference behaviour, i.e. "zero" (also for classification).
+    params.setdefault("default_rule", "zero")
+    task, n_classes = model.task()
+    if task == "classification":
+        est = SupRBClassifier(**params)
+        est.classes_ = np.asarray(doc["task"].get("classes", list(range(n_classes))))
+        if est.classes_.shape != (n_classes,):
+            raise ValueError(f"task.classes must hold {n_classes} labels")
+    else:
+        est = SupRB(**params)
+    est.task_ = task
     est.model_ = model
     est.n_features_in_ = model.n_features_in
     est.is_error_ = False

@@ -38,7 +38,8 @@ struct IterationRecord {
     double fitness = std::numeric_limits<double>::quiet_NaN();  // NaN for multi-objective SC
     Vector objectives;                                            // multi-objective SC only
     size_t complexity = 0;
-    double training_score = std::numeric_limits<double>::quiet_NaN();  // R^2 = 1 - error / Var(y)
+    double training_score = std::numeric_limits<double>::quiet_NaN();  // R^2 = 1 - error / Var(y);
+                                                                        // classification: balanced accuracy = 1 - error
     double coverage = 0.0;         // share of training samples matched by >= 1 elitist rule
     double mean_experience = std::numeric_limits<double>::quiet_NaN();  // over the elitist's rules
     double mean_volume = std::numeric_limits<double>::quiet_NaN();      // rule volume / input-space volume
@@ -75,7 +76,10 @@ public:
     /// Predict X. `report` (optional) receives the samples that were out of bounds,
     /// had unknown categories or were not matched by any rule; with
     /// `print_warnings` a one-line summary of them goes to stderr.
+    /// Classification: the predicted class codes (argmax of predict_proba).
     Vector predict(const Matrix& X, PredictionReport* report = nullptr) const;
+    /// Classification only: class probabilities (n_samples x n_classes), report as for predict().
+    Matrix predict_proba(const Matrix& X, PredictionReport* report = nullptr) const;
 
     // ------------------------------------------------------------ parameters
     std::shared_ptr<rd::RuleDiscovery> rule_discovery;              // default: ES1xLambda
@@ -92,6 +96,9 @@ public:
     /// the solution error, but not the complexity) and in predict(). It is part
     /// of every solution and cannot be deselected.
     DefaultRule default_rule = DefaultRule::Zero;
+    /// Regression (default) or classification; y then holds class codes 0..k-1
+    /// (see task.hpp). n_classes = 0: largest code in y + 1.
+    Task task;
     /// predict(): numeric inputs within oob_tolerance * (feature range) of the
     /// training input space count as inside (matched clamped, evaluated as is);
     /// samples further outside are reported and treated according to
@@ -131,6 +138,8 @@ public:
     const SchemaPtr& schema() const { return schema_; }
     /// The fitted default rule (see `default_rule`; null before fit).
     const Rule* default_rule_model() const { return default_rule_.get(); }
+    /// Task of the last fit (classification: with the resolved n_classes).
+    const Task& fitted_task() const { return task_; }
     BoundsPolicy bounds_policy() const { return {oob_tolerance, out_of_bounds}; }
     const std::vector<IterationRecord>& history() const { return history_; }
     const std::vector<FitMessage>& messages() const { return messages_; }
@@ -150,12 +159,16 @@ private:
     void message(FitMessage::Level level, const std::string& text);
     void record(const Vector& y, size_t requested, size_t accepted, double rd_s, double sc_s);
     SchemaPtr make_schema(const Matrix& X) const;
+    /// R^2, classification: balanced accuracy.
+    double training_score(const Vector& y, const Vector& pred) const;
+    Vector predict_impl(const Matrix& X, PredictionReport* report, Matrix* proba) const;
 
     std::shared_ptr<Pool> pool_ = std::make_shared<Pool>();  // heap-allocated: solutions keep a pointer to it
     Solution elitist_;
     std::shared_ptr<const Bounds> input_space_ = std::make_shared<Bounds>();
     SchemaPtr schema_;
     std::shared_ptr<const Rule> default_rule_;
+    Task task_;
     bool is_fitted_ = false;
     bool is_error_ = false;
     size_t n_features_in_ = 0;

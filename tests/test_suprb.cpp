@@ -1,5 +1,5 @@
 // SupRB C++ — end-to-end tests: fit ES/NS x GA/SPEA2, reproducibility,
-// n_jobs independence, JSON round trip, and unit checks of SC helpers.
+// n_jobs independence, JSON round trip, unit checks of SC helpers, classification.
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -505,6 +505,157 @@ void test_python_interop() {
     for (size_t i = 0; i < pred.size(); ++i) maxdiff = std::max(maxdiff, std::abs(pred[i] - prow[i][0]));
     CHECK(maxdiff < 1e-12);
 }
+
+/// Imbalanced 3-class problem on [-1, 1]^2 (class 2 is a small corner, ~8%).
+void make_class_data(size_t n, uint64_t seed, Matrix& X, Vector& y) {
+    Rng rng(seed);
+    X = Matrix(n, 2);
+    y.assign(n, 0.0);
+    for (size_t i = 0; i < n; ++i) {
+        const double a = rng.uniform(-1.0, 1.0), b = rng.uniform(-1.0, 1.0);
+        X(i, 0) = a;
+        X(i, 1) = b;
+        y[i] = (a > 0.6 && b > 0.3) ? 2.0 : (a + b > 0.0 ? 1.0 : 0.0);
+    }
+}
+
+void test_classification() {
+    // ---- metrics
+    {
+        const Vector yt{0, 0, 0, 1, 2, 2}, yp{0, 0, 1, 1, 2, 0};
+        CHECK(std::abs(balanced_accuracy(yt, yp, 3) - (2.0 / 3 + 1.0 + 0.5) / 3) < 1e-15);
+        CHECK(std::abs(balanced_accuracy({0, 0, 2}, {0, 1, 2}, 4) - (0.5 + 1.0) / 2) < 1e-15);  // absent classes skipped
+        Matrix P(2, 2);
+        P(0, 0) = 0.75, P(0, 1) = 0.25, P(1, 0) = 0.5, P(1, 1) = 0.5;
+        CHECK(std::abs(brier_score({0, 1}, P) - (2 * 0.0625 + 2 * 0.25) / 2) < 1e-15);
+        CHECK(argmax_rows(P) == (Vector{0, 0}));  // tie: smallest code
+    }
+
+    Matrix X, Xt;
+    Vector y, yt;
+    make_class_data(600, 1, X, y);
+    make_class_data(300, 2, Xt, yt);
+
+    // ---- rule: class frequencies and Brier score
+    {
+        Bounds b(2);
+        b.lower = {-1, -1};
+        b.upper = {0, 0};
+        auto in = std::make_shared<const Bounds>(estimate_bounds(X));
+        Rule r(b, in, Ridge(), std::make_shared<PseudoAccuracy>());
+        r.n_classes = 3;
+        r.fit(X, y);
+        Vector freq(3, 0.0);
+        for (uint32_t i : r.match_idx) freq[static_cast<size_t>(y[i])] += 1.0;
+        double sq = 0.0, brier = 0.0;
+        for (double& f : freq) f /= static_cast<double>(r.match_idx.size()), sq += f * f;
+        for (uint32_t i : r.match_idx)
+            for (size_t k = 0; k < 3; ++k) brier += std::pow(freq[k] - (y[i] == k ? 1.0 : 0.0), 2);
+        brier /= static_cast<double>(r.match_idx.size());
+        CHECK(r.proba.size() == 3 && std::abs(r.proba[0] - freq[0]) < 1e-15 && std::abs(r.proba[2] - freq[2]) < 1e-15);
+        CHECK(std::abs(r.error - std::max(brier, 1e-4)) < 1e-12 && std::abs(r.error - std::max(1 - sq, 1e-4)) < 1e-12);
+        CHECK(r.pred.empty());
+        CHECK(rd::Variance()(r, X, y));  // beats uniform probabilities
+    }
+
+    for (bool spea2 : {false, true}) {
+        SupRB m = make_model(false, spea2, 7, 1);
+        m.task = Task::classification();
+        m.default_rule = DefaultRule::Mean;
+        m.fit(X, y);
+        CHECK(m.fitted_task().is_classification() && m.fitted_task().n_classes == 3);
+
+        // SC error: 1 - balanced accuracy of the elitist on the training data
+        const Vector p = m.predict(X);
+        const double ba = balanced_accuracy(y, p, 3);
+        CHECK(std::abs(m.elitist().error - std::max(1.0 - ba, 1e-4)) < 1e-12);
+        // history: balanced accuracy of the elitist of that iteration (SPEA2 samples its
+        // elitist from the Pareto front on every call, so compare within the record)
+        CHECK(std::abs(m.history().back().training_score - (1.0 - m.history().back().error)) < 1e-12);
+        CHECK(ba > 0.8);
+        CHECK(balanced_accuracy(yt, m.predict(Xt), 3) > 0.75);
+
+        // probabilities: rows sum to 1, predict = argmax
+        const Matrix P = m.predict_proba(Xt);
+        CHECK(P.rows == Xt.rows && P.cols == 3);
+        double worst = 0.0;
+        for (size_t i = 0; i < P.rows; ++i) {
+            double s = 0.0;
+            for (size_t k = 0; k < 3; ++k) s += P(i, k);
+            worst = std::max(worst, std::abs(s - 1.0));
+        }
+        CHECK(worst < 1e-12);
+        CHECK(argmax_rows(P) == m.predict(Xt));
+
+        // default rule: training class frequencies for unmatched samples
+        const Rule* d = m.default_rule_model();
+        CHECK(d && d->proba.size() == 3);
+        double n2 = 0.0;
+        for (double v : y) n2 += v == 2.0;
+        CHECK(std::abs(d->proba[2] - n2 / static_cast<double>(y.size())) < 1e-15);
+        Matrix far(1, 2, 5.0);  // far outside: default rule (out_of_bounds = default)
+        PredictionReport rep;
+        m.print_warnings = false;
+        const Matrix Pf = m.predict_proba(far, &rep);
+        CHECK(rep.unmatched.size() == 1 && Pf(0, 2) == d->proba[2] && Pf(0, 0) == d->proba[0]);
+
+        // JSON round trip
+        const JsonValue doc = json::dump(m, "");
+        CHECK(doc.contains("task") && doc.at("task").at("n_classes").as_int() == 3);
+        auto L = json::load_from_string(doc.dump());
+        L.print_warnings = false;
+        CHECK(L.task.is_classification() && L.task.n_classes == 3);
+        CHECK(L.predict(Xt) == m.predict(Xt));
+        const Matrix PL = L.predict_proba(Xt);
+        CHECK(PL.data == P.data);
+    }
+
+    // zero default for classification: uniform probabilities (also when absent from JSON)
+    {
+        SupRB m = make_model(false, false, 7, 1);
+        m.task = Task::classification(4);  // class 3 never occurs
+        m.print_warnings = false;
+        m.fit(X, y);
+        CHECK(m.fitted_task().n_classes == 4 && m.default_rule_model()->proba == Vector(4, 0.25));
+        const JsonValue doc = json::dump(m, "");
+        CHECK(!doc.contains("default_rule"));
+        auto L = json::load_from_string(doc.dump());
+        L.print_warnings = false;
+        const Matrix Pf = L.predict_proba(Matrix(1, 2, 5.0));
+        CHECK(Pf.data == Vector(4, 0.25));
+    }
+
+    // validation
+    auto throws = [&](auto&& configure, const Vector& yy) {
+        SupRB m = make_model(false, false, 7, 1);
+        m.task = Task::classification();
+        configure(m);
+        try {
+            m.fit(X, yy);
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+    CHECK(throws([](SupRB& m) { m.default_rule = DefaultRule::Linear; }, y));
+    CHECK(throws([](SupRB& m) { m.task.n_classes = 2; }, y));  // code 2 out of range
+    Vector bad = y;
+    bad[3] = 0.5;
+    CHECK(throws([](SupRB&) {}, bad));
+    CHECK(throws([](SupRB&) {}, Vector(y.size(), 0.0)));  // a single class
+
+    // regression models do not write a task and refuse predict_proba
+    SupRB reg = make_model(false, false, 7, 1);
+    reg.fit(X, y);
+    CHECK(!json::dump(reg, "").contains("task"));
+    bool refused = false;
+    try {
+        reg.predict_proba(X);
+    } catch (const std::logic_error&) {
+        refused = true;
+    }
+    CHECK(refused);
+}
 }  // namespace
 
 int main() {
@@ -525,6 +676,7 @@ int main() {
     test_default_rule(X, y);
     test_out_of_bounds(X, y);
     test_python_interop();
+    test_classification();
 
     if (failures) {
         std::cerr << failures << " check(s) failed\n";
