@@ -12,7 +12,6 @@ dependencies = ["numpy>=1.20", "scikit-learn>=1.0"]
 
 [project.optional-dependencies]
 test = ["pytest", "pandas"]
-interop = ["suprb==1.0.15"]
 
 [tool.setuptools]
 package-dir = { "" = "python" }
