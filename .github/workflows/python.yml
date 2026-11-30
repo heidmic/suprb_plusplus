@@ -16,8 +16,8 @@ on:
 
 jobs:
   test:
-    name: pytest (${{ matrix.os }}, Python ${{ matrix.python }}${{ matrix.deps && format(', {0} deps', matrix.deps) || '' }})
-    runs-on: ${{ matrix.os }}
+    name: pytest (${{ matrix.runner || matrix.os }}, Python ${{ matrix.python }}${{ matrix.deps && format(', {0} deps', matrix.deps) || '' }})
+    runs-on: ${{ matrix.runner || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
@@ -57,7 +57,7 @@ jobs:
   interop:
     if: github.event_name == 'workflow_dispatch'
     name: interop (suprb ${{ inputs.suprb_ref }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # Matches the pinned Python 3.12.11 build.
 
     steps:
     - uses: actions/checkout@v4
