@@ -294,6 +294,8 @@ same parameters, defaults and module paths (`suprb.X.Y` → `suprb_cpp.X.Y`).
 
 ### Installation
 
+Requires Python ≥ 3.9, scikit-learn ≥ 1.6 and NumPy ≥ 1.20.
+
 ```sh
 pip install .              # builds the extension suprb_cpp._core (pybind11, requires a C++17 compiler)
 pip install -e .           # development mode
@@ -492,7 +494,11 @@ extended format that the Python package cannot load.
   with 23 rules on Friedman #1).
 - **Tests**: `test_reference_objects_and_python_load` in
   `python/tests/test_sklearn.py` checks C++→Python, also for a file with an
-  empty pool (both predict 0). It is skipped if `suprb` is not installed. The
+  empty pool (both predict 0). It is skipped if `suprb` is not installed;
+  with `SUPRB_REQUIRE_REFERENCE=1` it fails instead. In CI it runs only in the
+  manually triggered `interop` job of `.github/workflows/python.yml`
+  (*Run workflow*, input `suprb_ref`, default `f58e1eb`), which installs the
+  reference with its own pins on Python 3.12.11. The
   fixture in `tests/data/` (`python_model.json`, `python_X.csv`,
   `python_pred.csv`) was written by an earlier Python version; `test_suprb`
   checks that C++ reproduces its predictions.
@@ -502,8 +508,9 @@ extended format that the Python package cannot load.
   even for files written by Python itself. The interop test is then skipped.
 - **Installing the Python package next to `suprb_cpp`**: The Python `master`
   pins `python_requires ==3.12.11` and exact versions (e.g. scikit-learn
-  1.7.0), so a plain install would replace scikit-learn in the environment. To
-  keep the environment as it is:
+  1.7.0), so a plain install would replace scikit-learn in the environment
+  (the CI job does exactly that, in a fresh environment). To keep an existing
+  environment as it is:
   ```sh
   pip install tqdm matplotlib pandas
   pip install --no-deps --ignore-requires-python "git+https://github.com/heidmic/suprb@f58e1eb999a689a7dadfa8442ada6ec1f4dd7e5e"
@@ -569,6 +576,12 @@ repository and has not been repeated against `f58e1eb`.
 - The same `python/tests` with the versions the Python `master` pins
   (scikit-learn 1.7.0, pandas 2.3.0, pytest 8.4.1; Python 3.12.3 instead of
   3.12.11): 110 passed
+- Locally reproduced Linux jobs of `.github/workflows/python.yml` (Windows
+  jobs not run): Python 3.9.25 with the lower bounds (NumPy 1.20.3,
+  scikit-learn 1.6.0) and Python 3.14.10 (scikit-learn 1.9.1, NumPy 2.5.5),
+  108 passed, 2 skipped each; `interop` job on Python 3.12.11 with `suprb`
+  installed from `f58e1eb` with its pins, `SUPRB_REQUIRE_REFERENCE=1`:
+  110 passed. scikit-learn 1.5.2 fails at import (`validate_data`).
 
 **Not tested**: clang/libc++ and MSVC, including the portable
 fallback path in `random.hpp` that works without `__int128`.
@@ -587,6 +600,7 @@ tests/           test_suprb.cpp, test_components.cpp, test_categorical.cpp + Pyt
 python/src/      pybind11 bindings (bindings.cpp → suprb_cpp._core)
 python/suprb_cpp/  sklearn interface, components, JSON
 python/tests/    pytest suite
+.github/workflows/  cmake-multi-platform.yml (C++, ctest), python.yml (pip install + pytest)
 pyproject.toml, setup.py   pip build
 ```
 

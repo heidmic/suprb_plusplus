@@ -3,6 +3,7 @@
 import _thread
 import importlib.util
 import json
+import os
 import pickle
 import threading
 import warnings
@@ -29,6 +30,14 @@ from suprb_cpp.optimizer.solution.spea2 import StrengthParetoEvolutionaryAlgorit
 from suprb_cpp.rule.initialization import MeanInit
 
 HAVE_SUPRB = importlib.util.find_spec("suprb") is not None
+# Set by the CI interop job: a missing or unusable reference fails instead of skipping.
+REQUIRE_REFERENCE = os.environ.get("SUPRB_REQUIRE_REFERENCE") == "1"
+
+
+def skip_or_fail(reason):
+    if REQUIRE_REFERENCE:
+        pytest.fail(f"{reason} (SUPRB_REQUIRE_REFERENCE=1)")
+    pytest.skip(reason)
 
 
 @pytest.fixture(scope="module")
@@ -225,9 +234,10 @@ def test_json_roundtrip(data, tmp_path):
 
 # Baseline only: numeric features, regression, zero default rule and default
 # out-of-bounds settings, i.e. a file in the format of suprb.json.dump().
-@pytest.mark.skipif(not HAVE_SUPRB, reason="Python reference package suprb not installed")
 @pytest.mark.parametrize("empty_pool", [False, True])
 def test_reference_objects_and_python_load(data, tmp_path, empty_pool):
+    if not HAVE_SUPRB:
+        skip_or_fail("Python reference package suprb not installed")
     import suprb.json as pj
     from suprb.optimizer.rule.es import ES1xLambda as PES
     from suprb.optimizer.solution.ga import GeneticAlgorithm as PGA
@@ -247,7 +257,7 @@ def test_reference_objects_and_python_load(data, tmp_path, empty_pool):
     try:
         ref = pj.load(path)
     except TypeError as e:  # loader bug of suprb before f58e1eb (heidmic/suprb#217)
-        pytest.skip(f"suprb.json.load is broken in this suprb version: {e}")
+        skip_or_fail(f"suprb.json.load is broken in this suprb version: {e}")
     expected = suprb_cpp.json.load(path).predict(X)
     if empty_pool:
         np.testing.assert_array_equal(expected, 0.0)
