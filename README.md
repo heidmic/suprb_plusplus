@@ -567,21 +567,21 @@ repository and has not been repeated against `f58e1eb`.
 - g++ 13.3 with Make and CMake/ctest, no warnings with `-Wall -Wextra -Wpedantic`
 - AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer without findings
 - Line coverage C++ (`make coverage`, gcovr) 95 %, Python package 97 %
-- Python 3.12.3, scikit-learn 1.9.1, pybind11 3.1.0: `pip install .`,
-  `python/tests` 110 passed with `suprb` at `f58e1eb` (without `suprb`
-  installed, the two interop cases are skipped),
-  `sklearn.utils.estimator_checks.check_estimator` for `SupRB` 48 passed,
-  for `SupRBClassifier` 51 passed, 2 skipped each (non-determinism tag,
-  Array API)
-- The same `python/tests` with the versions the Python `master` pins
-  (scikit-learn 1.7.0, pandas 2.3.0, pytest 8.4.1; Python 3.12.3 instead of
-  3.12.11): 110 passed
-- Locally reproduced Linux jobs of `.github/workflows/python.yml` (Windows
-  jobs not run): Python 3.9.25 with the lower bounds (NumPy 1.20.3,
-  scikit-learn 1.6.0) and Python 3.14.10 (scikit-learn 1.9.1, NumPy 2.5.5),
-  108 passed, 2 skipped each; `interop` job on Python 3.12.11 with `suprb`
-  installed from `f58e1eb` with its pins, `SUPRB_REQUIRE_REFERENCE=1`:
-  110 passed. scikit-learn 1.5.2 fails at import (`validate_data`).
+- `python/tests` after `pip install ".[test]"` (pybind11 3.1.0), as in the
+  Linux jobs of `.github/workflows/python.yml` (Windows jobs not run locally).
+  The suite includes scikit-learn's estimator checks for `SupRB` and
+  `SupRBClassifier` (`test_estimator_checks.py`); their number depends on the
+  scikit-learn version:
+  - Python 3.9.25, lower bounds NumPy 1.20.3, scikit-learn 1.6.0:
+    207 passed, 4 skipped
+  - Python 3.14.10, scikit-learn 1.9.1, NumPy 2.5.5: 207 passed, 6 skipped
+  - Python 3.12.11 with `suprb` installed from `f58e1eb` with its pins
+    (scikit-learn 1.7.0, pandas 2.3.0, pytest 8.4.1),
+    `SUPRB_REQUIRE_REFERENCE=1`: 211 passed, 2 skipped
+  - Skipped: the two interop cases without `suprb`; one estimator check per
+    estimator because of the `non_deterministic` tag; with scikit-learn 1.9
+    two Array API checks (`SCIPY_ARRAY_API` not set)
+  - scikit-learn 1.5.2 fails at import (`validate_data`)
 
 **Not tested**: clang/libc++ and MSVC, including the portable
 fallback path in `random.hpp` that works without `__int128`.
