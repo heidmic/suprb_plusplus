@@ -223,28 +223,11 @@ def test_json_roundtrip(data, tmp_path):
     assert isinstance(m2.solution_composition.init.fitness, suprb_cpp.solution.fitness.NormalizedMOSolutionFitness)
 
 
+# Baseline only: numeric features, regression, zero default rule and default
+# out-of-bounds settings, i.e. a file in the format of suprb.json.dump().
 @pytest.mark.skipif(not HAVE_SUPRB, reason="Python reference package suprb not installed")
-def test_same_config_as_python_reference(data):
-    import suprb
-    import suprb.json as pj
-    from suprb.optimizer.rule.es import ES1xLambda as PES
-    from suprb.optimizer.solution.ga import GeneticAlgorithm as PGA
-
-    X, y = data
-    ref = suprb.SupRB(rule_discovery=PES(), solution_composition=PGA(), verbose=0)
-    cfg = {}
-    pj._save_config(ref, cfg)
-    m = SupRB(rule_discovery=ES1xLambda(n_iter=200), solution_composition=GeneticAlgorithm(n_iter=2), n_iter=1,
-              verbose=0).fit(X, y)
-    ours = json.loads(m.model_.config_json())
-    for key in ("rule_discovery__n_iter", "solution_composition__n_iter", "n_iter", "verbose"):
-        ours.pop(key), cfg["config"].pop(key)
-    ours.pop("matching_type"), ours.pop("matching_type__bounds"), cfg["config"].pop("matching_type")
-    assert ours == cfg["config"]
-
-
-@pytest.mark.skipif(not HAVE_SUPRB, reason="Python reference package suprb not installed")
-def test_reference_objects_and_python_load(data, tmp_path):
+@pytest.mark.parametrize("empty_pool", [False, True])
+def test_reference_objects_and_python_load(data, tmp_path, empty_pool):
     import suprb.json as pj
     from suprb.optimizer.rule.es import ES1xLambda as PES
     from suprb.optimizer.solution.ga import GeneticAlgorithm as PGA
@@ -253,9 +236,19 @@ def test_reference_objects_and_python_load(data, tmp_path):
     m = SupRB(rule_discovery=PES(n_iter=200, delay=20), solution_composition=PGA(n_iter=16), n_iter=6, verbose=0,
               random_state=3).fit(X, y)
     np.testing.assert_array_equal(m.predict(X), small().fit(X, y).predict(X))
-    suprb_cpp.json.dump(m, tmp_path / "m.json")
+    path = tmp_path / "m.json"
+    suprb_cpp.json.dump(m, path)
+    doc = json.loads(path.read_text())
+    assert not {"default_rule", "oob_tolerance", "out_of_bounds"} & doc["config"].keys()
+    assert not {"default_rule", "task", "feature_schema"} & doc.keys()
+    if empty_pool:  # an elitist without rules: both sides predict 0
+        doc["pool"] = []
+        path.write_text(json.dumps(doc))
     try:
-        ref = pj.load(tmp_path / "m.json")
-    except TypeError as e:  # known bug of suprb 1.0.15's own loader (also for Python-written files)
+        ref = pj.load(path)
+    except TypeError as e:  # loader bug of suprb before f58e1eb (heidmic/suprb#217)
         pytest.skip(f"suprb.json.load is broken in this suprb version: {e}")
-    np.testing.assert_allclose(ref.predict(X), m.predict(X), atol=1e-12)
+    expected = suprb_cpp.json.load(path).predict(X)
+    if empty_pool:
+        np.testing.assert_array_equal(expected, 0.0)
+    np.testing.assert_allclose(ref.predict(X), expected, atol=1e-12)

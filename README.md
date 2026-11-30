@@ -2,7 +2,9 @@
 
 C++17 implementation of the **Supervised Rule-based Learning System (SupRB)** following
 Heider et al. (2023) and the dissertation of M. Heider (2025). The Python
-implementation <https://github.com/heidmic/suprb> (version 1.0.15) served as the reference.
+implementation <https://github.com/heidmic/suprb> served as the reference (originally
+version 1.0.15; compatibility is now tested against its `master` branch, see
+[Compatibility with Python](#compatibility-with-python)).
 
 SupRB alternates between two independent optimizers:
 
@@ -464,6 +466,15 @@ and GA; `--spea2` and `--ns` select the alternatives.
 
 ## Compatibility with Python
 
+Compatibility is tested against the `master` branch of
+<https://github.com/heidmic/suprb>, last at commit `f58e1eb` (2026-11-30).
+The Python package reports version 1.0.15 regardless of the commit and is not
+on PyPI, so the commit is the reference. Everything in this section applies to
+the **baseline**: regression, numerical features, the zero default rule and the
+default out-of-bounds settings. Models that use an extension (default rule
+`mean`/`linear`, categorical features, classification) are written in an
+extended format that the Python package cannot load.
+
 - **JSON format**: `json::dump` produces output byte-identical to
   `suprb.json.dump()` (same key order, separators, float representation,
   class names `class:suprb....`, including `matching_type__bounds`). As in Python,
@@ -475,15 +486,28 @@ and GA; `--spea2` and `--ns` select the alternatives.
   (including Python reference files) load with the C++ defaults, i.e. with
   the 0.5 % tolerance. For reference-identical predictions set
   `LoadedModel::bounds_policy.tolerance = 0` (Python: `oob_tolerance=0`).
-- **Verified in both directions**: Models trained in C++ load in Python and
-  vice versa. Predictions agree up to floating-point rounding
-  (max. deviation 6.7e-16 C++→Python, 8.9e-16 Python→C++). The fixture is located in
-  `tests/data/` (`python_model.json`, `python_X.csv`, `python_pred.csv`).
-- **Known bug in the Python loader**: `suprb.json.load()` (1.0.15) fails while
-  reconstructing the estimator with
+- **Loading in both directions** (as of `f58e1eb`): Models trained in C++ load
+  in Python and vice versa. Predictions agree up to floating-point rounding
+  (max. deviation 8.9e-16 C++→Python, 6.7e-16 Python→C++ for a Python model
+  with 23 rules on Friedman #1).
+- **Tests**: `test_reference_objects_and_python_load` in
+  `python/tests/test_sklearn.py` checks C++→Python, also for a file with an
+  empty pool (both predict 0). It is skipped if `suprb` is not installed. The
+  fixture in `tests/data/` (`python_model.json`, `python_X.csv`,
+  `python_pred.csv`) was written by an earlier Python version; `test_suprb`
+  checks that C++ reproduces its predictions.
+- **Older Python versions**: Before `f58e1eb` (heidmic/suprb#217),
+  `suprb.json.load()` fails with
   `NPoint.__init__() got an unexpected keyword argument 'crossover_rate'`,
-  even for files written by Python itself. The cause is the Python
-  configuration, not the C++ format.
+  even for files written by Python itself. The interop test is then skipped.
+- **Installing the Python package next to `suprb_cpp`**: The Python `master`
+  pins `python_requires ==3.12.11` and exact versions (e.g. scikit-learn
+  1.7.0), so a plain install would replace scikit-learn in the environment. To
+  keep the environment as it is:
+  ```sh
+  pip install tqdm matplotlib pandas
+  pip install --no-deps --ignore-requires-python "git+https://github.com/heidmic/suprb@f58e1eb999a689a7dadfa8442ada6ec1f4dd7e5e"
+  ```
 
 ## Differences from the Python implementation
 
@@ -523,24 +547,28 @@ and GA; `--spea2` and `--ns` select the alternatives.
 
 | | R² | Rules | Runtime |
 |---|---|---|---|
-| Python 1.0.15 | 0.8837 | 27 | 164.9 s |
+| Python (1.0.15, earlier state) | 0.8837 | 27 | 164.9 s |
 | C++ | 0.8806 | 24 | 2.8 s |
 
 The Python version ran concurrently on the same 2-core machine, so the
 runtimes are only a rough indication. With seed 1, C++ reaches
-R² 0.8944 with 19 rules.
+R² 0.8944 with 19 rules. The Python run used an earlier state of the
+repository and has not been repeated against `f58e1eb`.
 
 ## Tested
 
 - g++ 13.3 with Make and CMake/ctest, no warnings with `-Wall -Wextra -Wpedantic`
 - AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer without findings
 - Line coverage C++ (`make coverage`, gcovr) 95 %, Python package 97 %
-- Python 3.12, scikit-learn 1.9.1, pybind11 3.1.0: `pip install .`, `python/tests`
-  109 passed, 1 skipped (the known bug in the Python loader; without
-  `suprb` installed, both interop tests are skipped),
+- Python 3.12.3, scikit-learn 1.9.1, pybind11 3.1.0: `pip install .`,
+  `python/tests` 110 passed with `suprb` at `f58e1eb` (without `suprb`
+  installed, the two interop cases are skipped),
   `sklearn.utils.estimator_checks.check_estimator` for `SupRB` 48 passed,
   for `SupRBClassifier` 51 passed, 2 skipped each (non-determinism tag,
   Array API)
+- The same `python/tests` with the versions the Python `master` pins
+  (scikit-learn 1.7.0, pandas 2.3.0, pytest 8.4.1; Python 3.12.3 instead of
+  3.12.11): 110 passed
 
 **Not tested**: clang/libc++ and MSVC, including the portable
 fallback path in `random.hpp` that works without `__int128`.
