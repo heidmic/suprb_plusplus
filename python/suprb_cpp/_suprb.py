@@ -188,11 +188,12 @@ _MAX_CATEGORIES = 2**16
 # Columns of SupRB.history_ (in this order); the rest are float64.
 _HISTORY_KEYS = (
     "iteration", "error", "fitness", "complexity", "training_score", "coverage", "mean_experience",
-    "mean_volume", "pool_size", "rules_requested", "rules_accepted", "rd_seconds", "sc_seconds",
+    "mean_volume", "pool_size", "rules_requested", "rules_accepted", "rd_evaluations", "rd_seconds", "sc_seconds",
     "early_stopping_counter", "hypervolume", "pareto_front_size",
 )
 _HISTORY_INT_KEYS = frozenset(
-    {"iteration", "complexity", "pool_size", "rules_requested", "rules_accepted", "early_stopping_counter",
+    {"iteration", "complexity", "pool_size", "rules_requested", "rules_accepted", "rd_evaluations",
+     "early_stopping_counter",
      "pareto_front_size"}
 )
 
@@ -210,7 +211,7 @@ class _BaseSupRB(BaseEstimator):
 
     Parameters
     ----------
-    rule_discovery : ES1xLambda or NoveltySearch, default=None (ES1xLambda())
+    rule_discovery : ES1xLambda, NoveltySearch or RandomSearch, default=None (ES1xLambda())
     solution_composition : GeneticAlgorithm or StrengthParetoEvolutionaryAlgorithm2,
         default=None (GeneticAlgorithm())
     matching_type : OrderedBound or MixedBound, default=None
@@ -308,14 +309,19 @@ class _BaseSupRB(BaseEstimator):
         Per-iteration diagnostics (``pandas.DataFrame(history_)`` works):
         ``iteration, error, fitness, complexity, training_score, coverage,
         mean_experience, mean_volume, pool_size, rules_requested, rules_accepted,
-        rd_seconds, sc_seconds, early_stopping_counter, hypervolume,
+        rd_evaluations, rd_seconds, sc_seconds, early_stopping_counter, hypervolume,
         pareto_front_size`` and, for multi-objective SC, ``objectives``
         (n_iterations, n_objectives). ``coverage`` is the share of training
         samples matched by at least one rule of the elitist (unmatched samples
-        are predicted by the default rule). Kept by pickling, empty for JSON-loaded models.
+        are predicted by the default rule). ``rd_evaluations`` counts the rule
+        evaluations (``Rule.fit`` calls, incl. rejected candidates) of the
+        iteration's rule discovery, i.e. its search budget. Kept by pickling,
+        empty for JSON-loaded models.
     stop_reason_ : str
         ``"completed"``, ``"early_stopping"``, ``"callback"`` or ``"error"``.
     initial_rules_accepted_ : int
+    initial_rules_evaluations_ : int
+        Rule evaluations spent on the initial rules (``n_initial_rules``).
     categorical_features_ : ndarray of int
         Indices of the categorical columns (empty for purely numeric data).
     categorical_cardinalities_ : ndarray of int
@@ -593,6 +599,7 @@ class _BaseSupRB(BaseEstimator):
         self.history_ = self._history_arrays(model.history())
         self.stop_reason_ = "error" if self.is_error_ else model.stop_reason
         self.initial_rules_accepted_ = model.initial_rules_accepted
+        self.initial_rules_evaluations_ = model.initial_rules_evaluations
         self._report(model.messages())
         if cleanup and not self.is_error_:
             model.cleanup()

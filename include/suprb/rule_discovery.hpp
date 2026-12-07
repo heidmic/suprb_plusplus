@@ -87,8 +87,15 @@ struct RuleInit : Component {
         : fitness(fitness ? fitness : std::make_shared<VolumeWu>()), model(model_alpha) {}
 
     /// New (unfitted) rule around `mean` (uniform in `bounds` if empty).
-    /// With a feature schema, every category mask starts as {category of mean}.
+    /// With a feature schema, every category mask starts as {category of mean};
+    /// sample_rule() may then widen it.
     RulePtr operator()(Rng& rng, const Vector* mean = nullptr) const;
+    /// Unfitted rule with the given genotype and this initialisation's components
+    /// (input space, local model, fitness, task, schema).
+    RulePtr make_rule(Bounds b, std::vector<CategoryMask> categories = {}) const;
+    /// Sample the genotype of `rule` around `mean` (default: sample_bounds on the
+    /// numeric bounds, category masks stay {category of mean}).
+    virtual void sample_rule(Rule& rule, const Vector& mean, Rng& rng) const { sample_bounds(rule.bounds, mean, rng); }
     virtual void sample_bounds(Bounds& b, const Vector& mean, Rng& rng) const = 0;
     void write_params(Config& cfg, const std::string& prefix) const override;
 
@@ -126,6 +133,54 @@ struct HalfnormInit : RuleInit {
     void write_params(Config& cfg, const std::string& prefix) const override;
     double sigma;
 };
+
+/// Uninformed box around the origin with a drawn share of the input space
+/// (C++ extension, for random search baselines).
+///
+/// Per rule: target share c ~ U(0, 1] of the input-space volume and weights
+/// p ~ Dirichlet(1, ..., 1) over all features. Feature i gets the relative
+/// width c^p_i (the product over all features is c):
+///  - numeric: width c^p_i * (upper_i - lower_i) of the input space, placed
+///    uniformly such that it contains the origin; an interval reaching beyond
+///    the input space is shifted back inside (width and origin are kept);
+///  - categorical (k categories): m = stochastic rounding of c^p_i * k, at
+///    least 1; the origin's category plus m - 1 others drawn uniformly.
+/// Without a schema all features are numeric.
+struct TargetVolumeInit : RuleInit {
+    using RuleInit::RuleInit;
+    void sample_rule(Rule& rule, const Vector& mean, Rng& rng) const override;
+    void sample_bounds(Bounds& b, const Vector& mean, Rng& rng) const override;
+    std::string class_name() const override { return "suprb_cpp.rule.initialization.TargetVolumeInit"; }
+};
+
+/// Sensitivity variant of TargetVolumeInit: independent offsets per feature
+/// (C++ extension). Numeric: [o - u1 * R/2, o + u2 * R/2] with u1, u2 ~ U(0, 1)
+/// and R the input-space width, shifted back inside like TargetVolumeInit.
+/// Categorical: relative width (u1 + u2) / 2 (the numeric distribution), m by
+/// stochastic rounding of that share * k, at least 1, origin category included.
+/// Note: the covered volume share shrinks exponentially with the dimension.
+struct UniformOffsetInit : RuleInit {
+    using RuleInit::RuleInit;
+    void sample_rule(Rule& rule, const Vector& mean, Rng& rng) const override;
+    void sample_bounds(Bounds& b, const Vector& mean, Rng& rng) const override;
+    std::string class_name() const override { return "suprb_cpp.rule.initialization.UniformOffsetInit"; }
+};
+
+// ================================================================ novelty-based final selection
+/// Final selection by novelty shared by NoveltySearch and RandomSearch.
+///
+/// The candidates (match bitsets over `n_samples` training samples, with their
+/// fitness) are ordered by fitness (descending, stable). Every candidate's score
+/// is its Hamming distance to the nearest rule of `pool` (infinite for an empty
+/// pool). Up to `n_select` times the candidate with the largest score is chosen
+/// (ties: the fitter / earlier one) and all scores are updated with the distance
+/// to it; candidates are never compared with each other before one of them is
+/// chosen. Stops early when the largest score is 0 (only match sets that are
+/// already present remain). Returns indices into `bits` in selection order.
+/// The result does not depend on n_jobs.
+std::vector<size_t> select_novel(const std::vector<const std::vector<uint64_t>*>& bits,
+                                 const std::vector<double>& fitness, const Pool& pool, size_t n_samples,
+                                 size_t n_select, int n_jobs = 1);
 
 // ================================================================ mutation
 /// Mutation of the category masks of a rule (applied after the numeric mutation).
@@ -379,6 +434,11 @@ struct RuleDiscovery : Component {
     /// The numeric rule mutation of this optimizer (receives the categorical mutation).
     virtual RuleMutation* rule_mutation() const { return nullptr; }
     virtual void reset() {}
+
+    /// Number of Rule::fit calls (candidate evaluations) of the last optimize()
+    /// call, including rejected and non-matching candidates; refits of already
+    /// evaluated genotypes are not counted.
+    size_t n_evaluations = 0;
 
     void write_common_params(Config& cfg, const std::string& prefix) const;
 

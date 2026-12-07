@@ -22,6 +22,7 @@
 #include "suprb/prediction.hpp"
 #include "suprb/rule.hpp"
 #include "suprb/rule_discovery.hpp"
+#include "suprb/rs.hpp"
 #include "suprb/scaling.hpp"
 #include "suprb/solution.hpp"
 #include "suprb/solution_composition.hpp"
@@ -47,6 +48,7 @@ struct IterationRecord {
     size_t pool_size = 0;
     size_t rules_requested = 0;
     size_t rules_accepted = 0;     // rules that passed the acceptance criterion
+    size_t rd_evaluations = 0;     // Rule::fit calls of this iteration's rule discovery (search budget)
     // wall-clock seconds
     double rd_seconds = 0.0;
     double sc_seconds = 0.0;
@@ -145,6 +147,8 @@ public:
     const std::vector<FitMessage>& messages() const { return messages_; }
     /// Rules accepted by the initial rule discovery (n_initial_rules requested).
     size_t initial_rules_accepted() const { return initial_rules_accepted_; }
+    /// Rule::fit calls of the rule discovery that generated the initial rules.
+    size_t initial_rules_evaluations() const { return initial_rules_evaluations_; }
     /// "completed", "early_stopping", "callback" or "error" (empty before fit).
     const std::string& stop_reason() const { return stop_reason_; }
 
@@ -157,7 +161,7 @@ private:
     bool check_early_stopping();
     void log(const std::string& msg, int priority) const;
     void message(FitMessage::Level level, const std::string& text);
-    void record(const Vector& y, size_t requested, size_t accepted, double rd_s, double sc_s);
+    void record(const Vector& y, size_t requested, size_t accepted, size_t evaluations, double rd_s, double sc_s);
     SchemaPtr make_schema(const Matrix& X) const;
     /// R^2, classification: balanced accuracy.
     double training_score(const Vector& y, const Vector& pred) const;
@@ -183,6 +187,8 @@ private:
     double y_variance_ = 0.0;
     size_t last_accepted_ = 0;
     size_t initial_rules_accepted_ = 0;
+    size_t last_evaluations_ = 0;
+    size_t initial_rules_evaluations_ = 0;
     std::vector<IterationRecord> history_;
     std::vector<FitMessage> messages_;
     std::string stop_reason_;

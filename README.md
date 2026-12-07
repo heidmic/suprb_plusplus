@@ -21,7 +21,9 @@ SupRB alternates between two independent optimizers:
    beta sampler for the elitist).
 
 As an extension beyond the reference, the C++ version supports **categorical
-features** (see [Categorical features](#categorical-features)).
+features** (see [Categorical features](#categorical-features)) and a
+**random search baseline** for rule discovery with budget counters (see
+[Random search baseline](#random-search-baseline)).
 
 Dependencies: none apart from the C++17 standard library and threads.
 
@@ -67,6 +69,8 @@ to stderr.
 | `python/tests/test_sklearn.py` | sklearn protocol, Pipeline/CV/GridSearch, pickle, threads, KeyboardInterrupt, Python interop |
 | `python/tests/test_categorical.py` | Categorical features via Python: rule views against the model (including unknown codes), specification by index/mask/name, cardinalities, `dontcare`/`nomatch`, NaN handling, parameter validation, both mutation operators and the default, JSON/pickle/`cleanup`, pipeline with `OrdinalEncoder` + `GridSearchCV` |
 | `python/tests/test_behaviour.py` | Early stopping (termination, message, ignored for MO), `verbose` levels, parameter validation, NotFitted, rule views, JSON edge cases, `history_` (consistency with the fitted state, independently recomputed coverage, MO, pickle/JSON), callback (stop, exceptions, clone), logging/warnings |
+| `tests/test_rs.cpp` | Random search baseline: `TargetVolumeInit`/`UniformOffsetInit` (origin covered, widths, shift at the border, categories), `select_novel` (order, ties, duplicates, empty pool), `RandomSearch` (budget, both final selections, paired origins with ES, `n_jobs` independence), ES `archive_best`, end to end |
+| `python/tests/test_random_search.py` | Random search via Python: both final selections × both inits, `rd_evaluations`/`initial_rules_evaluations_`, reproducibility/`n_jobs`, no duplicate match sets, validation, params/clone/JSON, categorical features; ES `archive_best` (operator check, budget, JSON); NS budget formula |
 | `python/tests/test_prediction.py` | Prediction report: `diagnose` masks against the rules, warning classes and texts, filtering, JSON/pickle, unknown categories; default rule: predictions, SC error, Ridge reference, JSON, training message, validation; `oob_tolerance` / `out_of_bounds` |
 
 Line coverage (gcovr, all three C++ suites): 95 %; Python package (coverage.py): 97 %.
@@ -248,16 +252,73 @@ prediction:
 | `coverage` | Fraction of training samples covered by at least one rule of the elitist; uncovered samples are predicted by the default rule |
 | `mean_experience`, `mean_volume` | Mean over the elitist's rules; volume relative to the input space |
 | `pool_size`, `rules_requested`, `rules_accepted` | Pool size and how many new rules passed acceptance |
+| `rd_evaluations` | Rule evaluations (`Rule::fit` calls, incl. rejected and non-matching candidates) of this iteration's RD, i.e. its search budget |
 | `rd_seconds`, `sc_seconds` | Runtime of RD and SC |
 | `early_stopping_counter` | Value of the counter that decides on termination |
 | `hypervolume`, `pareto_front_size` | Multi-objective SC only |
 
 In addition there are `stop_reason()` (`completed`, `early_stopping`, `callback`,
-`error`), `initial_rules_accepted()` and `messages()`: events with level
+`error`), `initial_rules_accepted()`, `initial_rules_evaluations()` and `messages()`: events with level
 Info/Warning/Error, i.e. early stop, stop on request, empty pool and errors.
 Warnings and errors are additionally written to stderr; set
 `print_warnings = false` to disable this. `request_stop()` ends training after the
 current iteration.
+
+### Random search baseline
+
+C++ extension for studying rule discovery itself: does a search operator
+find better rules than uninformed sampling with the same budget and the same
+final selection?
+
+- `rd::RandomSearch(n_candidates, final_selection, origin, init, acceptance, constraint)`
+  draws `n_rules` origins per call (same random stream layout as `ES1xLambda`,
+  so the same seed gives the same origins) and samples `n_candidates` rules
+  around each of them (`n_rules * n_candidates` evaluations). Only candidates
+  that match at least one example and pass `acceptance` are eligible.
+  - `final_selection = "fitness"`: per origin the fittest eligible candidate
+    (= final selection of `ES1xLambda(',', archive_best = true)`).
+  - `final_selection = "novelty"`: all eligible candidates form one list;
+    up to `n_rules` are chosen like the final selection of `NoveltySearch`
+    (shared function `rd::select_novel`: iteratively the candidate with the
+    largest Hamming distance of its match set to the nearest rule of the pool
+    or the already chosen ones; ties: fitter, then earlier; candidates whose
+    match set already exists are never chosen). To bound memory, only one
+    candidate per distinct match set (the fittest) is kept; this does not
+    change the result.
+- Uninformed initialisations (usable with every RD):
+  - `rd::TargetVolumeInit` (default of `RandomSearch`): target share
+    `c ~ U(0, 1]` of the input-space volume, split by Dirichlet(1, …, 1)
+    weights `p`; feature `i` gets the relative width `c^p_i`. Numeric
+    intervals contain the origin and are shifted back into the input space
+    (width kept); a categorical feature admits the origin's category plus
+    others, about `c^p_i · k` in total.
+  - `rd::UniformOffsetInit` (sensitivity variant): `[o − u₁·R/2, o + u₂·R/2]`
+    per feature. Its covered volume shrinks exponentially with the dimension
+    (median share ≈ 2 % at d = 5, ≈ 0.04 % at d = 10).
+- `ES1xLambda::archive_best` (operator `','` only, default `false`): return
+  the fittest accepted rule of the whole run (start rule included) instead of
+  the last parent. Not written to JSON at its default, so existing configs stay
+  unchanged.
+- Budget: `history()[i].rd_evaluations` and `initial_rules_evaluations()`
+  count the evaluations actually spent. Per call: ES `','`/`'+'`
+  `n_rules · (1 + n_iter · λ)` (less for `'&'` with early stop), NS
+  `μ + n_iter · λ` (even λ), RS `n_rules · n_candidates`.
+
+Python:
+
+```python
+from suprb_cpp.optimizer.rule.rs import RandomSearch
+from suprb_cpp.rule.initialization import TargetVolumeInit, UniformOffsetInit
+
+rs = RandomSearch(n_candidates=1000, final_selection="novelty", init=TargetVolumeInit())
+es = ES1xLambda(operator=",", archive_best=True)
+m = SupRB(rule_discovery=rs).fit(X, y)
+m.history_["rd_evaluations"], m.initial_rules_evaluations_
+```
+
+This `RandomSearch` is not a port of `suprb.optimizer.rule.rs.RandomSearch`
+of the Python reference (different sampling, budget and final selection);
+it therefore has its own class name `suprb_cpp.optimizer.rule.rs.RandomSearch`.
 
 ### Prediction report
 
@@ -585,7 +646,8 @@ extended format that the Python package cannot load.
   `check_pipeline_consistency`, `check_methods_sample_order_invariance` and
   `check_methods_subset_invariance`.
 - **Classification** is a C++ extension; the Python reference only does regression.
-- **Optimizers not ported**: Of the Python optimizers, RS, ABC, ACO,
+- **Optimizers not ported**: Of the Python optimizers, RS (see the separate
+  [random search baseline](#random-search-baseline) instead), ABC, ACO,
   GWO, NSGA-II/III, PSO, SAGA and TS are missing. Using them from Python raises `ValueError`.
 
 ## Reference run
@@ -634,11 +696,11 @@ fallback path in `random.hpp` that works without `__int128`.
 include/suprb/   public headers (suprb.hpp includes everything;
                  bits.hpp: popcount for category masks, ridge.hpp: local model,
                  scaling.hpp: MinMaxScaler/StandardScaler for the required scaling)
-src/             implementation (RD, ES, NS, SC, GA, SPEA2, JSON, matrix,
+src/             implementation (RD, ES, NS, RS, SC, GA, SPEA2, JSON, matrix,
                  ridge.cpp: ridge solver, parallel.hpp: internal thread pool)
 examples/        suprb_example (training), suprb_predict (prediction),
                  basic_regression.py, compare_sklearn.py (Python)
-tests/           test_suprb.cpp, test_components.cpp, test_categorical.cpp + Python interop fixture in tests/data/
+tests/           test_suprb.cpp, test_components.cpp, test_categorical.cpp, test_rs.cpp + Python interop fixture in tests/data/
 python/src/      pybind11 bindings (bindings.cpp → suprb_cpp._core)
 python/suprb_cpp/  sklearn interface, components, JSON
 python/tests/    pytest suite

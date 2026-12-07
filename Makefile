@@ -9,7 +9,7 @@ SRC  := $(wildcard src/*.cpp)
 OBJ  := $(patsubst src/%.cpp,$(BUILD)/%.o,$(SRC))
 LIB  := $(BUILD)/libsuprb.a
 
-all: $(LIB) $(BUILD)/suprb_example $(BUILD)/suprb_predict $(BUILD)/test_suprb $(BUILD)/test_components $(BUILD)/test_categorical
+all: $(LIB) $(BUILD)/suprb_example $(BUILD)/suprb_predict $(BUILD)/test_suprb $(BUILD)/test_components $(BUILD)/test_categorical $(BUILD)/test_rs
 
 # -MMD -MP: also rebuild objects when an included header changes.
 $(BUILD)/%.o: src/%.cpp | $(BUILD)
@@ -35,10 +35,14 @@ $(BUILD)/test_components: tests/test_components.cpp $(LIB)
 $(BUILD)/test_categorical: tests/test_categorical.cpp $(LIB)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< $(LIB) -o $@ $(LDLIBS)
 
-test: $(BUILD)/test_suprb $(BUILD)/test_components $(BUILD)/test_categorical
+$(BUILD)/test_rs: tests/test_rs.cpp $(LIB)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< $(LIB) -o $@ $(LDLIBS)
+
+test: $(BUILD)/test_suprb $(BUILD)/test_components $(BUILD)/test_categorical $(BUILD)/test_rs
 	$(BUILD)/test_suprb
 	$(BUILD)/test_components
 	$(BUILD)/test_categorical
+	$(BUILD)/test_rs
 
 # Line coverage (needs gcovr): make coverage
 coverage: clean

@@ -196,12 +196,14 @@ std::vector<RulePtr> NoveltySearch::rule_selection(const std::vector<RulePtr>& r
 std::vector<RulePtr> NoveltySearch::optimize(const Matrix& X, const Vector& y, size_t n_rules) {
     if (!pool) throw std::logic_error("NoveltySearch: pool not set");
     Rng rng(seed);
+    n_evaluations = 0;
 
     // The archive starts with the current pool; rules are shared read-only.
     std::vector<RulePtr> archive(pool->begin(), pool->end());
 
     const auto origins = (*origin_generation)(mu, X, y, *pool, elitist, rng);
     std::vector<RulePtr> population = initial_rules(origins, X, y, rng);
+    n_evaluations += population.size();
 
     std::vector<RulePtr> best_children;
     for (size_t it = 0; it < n_iter; ++it) {
@@ -223,6 +225,7 @@ std::vector<RulePtr> NoveltySearch::optimize(const Matrix& X, const Vector& y, s
             RulePtr m = (*mutation)(*c, rng);
             (*constraint)(*m);
             m->fit(X, y);
+            ++n_evaluations;
             if (m->is_fitted && m->experience > 0) valid.push_back(std::move(m));
         }
 
@@ -236,7 +239,6 @@ std::vector<RulePtr> NoveltySearch::optimize(const Matrix& X, const Vector& y, s
         }
     }
 
-    constexpr double eps = 0.0;  // tolerance for similarity; 0 = suppress exact match duplicates.
     if (n_rules == 0) return {};
 
     // archive starts with the pool; only its appended suffix contains candidates.
@@ -258,34 +260,17 @@ std::vector<RulePtr> NoveltySearch::optimize(const Matrix& X, const Vector& y, s
         eligible.push_back(r);
     }
 
-    // std::max_element returns the first maximum: fitness, then archive order
-    std::stable_sort(eligible.begin(), eligible.end(),
-        [](const RulePtr& a, const RulePtr& b) {
-            return a->fitness > b->fitness;
-        });
-
-    std::vector<double> nearest(
-        eligible.size(), std::numeric_limits<double>::infinity());
-
-    for (size_t i = 0; i < eligible.size(); ++i) {
-        for (const auto& p : *pool) {
-            nearest[i] = std::min(nearest[i], eligible[i]->hamming(*p));
-        }
+    // Most novel w.r.t. the pool and the already chosen rules (ties: fitness, then archive order).
+    std::vector<const std::vector<uint64_t>*> bits;
+    std::vector<double> fitness;
+    bits.reserve(eligible.size());
+    fitness.reserve(eligible.size());
+    for (const auto& r : eligible) {
+        bits.push_back(&r->match_bits);
+        fitness.push_back(r->fitness);
     }
-
     Pool chosen;
-    const size_t limit = std::min(n_rules, eligible.size());
-    for (size_t slot = 0; slot < limit; ++slot) {
-        const auto it = std::max_element(nearest.begin(), nearest.end());
-        if (*it <= eps) break;
-
-        const size_t j = static_cast<size_t>(it - nearest.begin());
-
-        chosen.push_back(eligible[j]);
-        for (size_t i = 0; i < eligible.size(); ++i) {
-            nearest[i] = std::min(nearest[i], eligible[i]->hamming(*eligible[j]));
-        }
-    }
+    for (size_t i : select_novel(bits, fitness, *pool, X.rows, n_rules, n_jobs)) chosen.push_back(eligible[i]);
     return chosen;
 }
 
