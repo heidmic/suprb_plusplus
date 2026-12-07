@@ -121,7 +121,7 @@ void test_cross_platform_fingerprint() {
     std::printf("fingerprints: rng=%016llx model=%016llx\n", static_cast<unsigned long long>(rng_fp),
                 static_cast<unsigned long long>(model_fp));
     CHECK(rng_fp == 0x4bcd4ea3afd403c4ULL);
-    CHECK(model_fp == 0xc2877404569ff5bcULL);
+    CHECK(model_fp == 0x2574df68f1e0db7eULL);
 }
 
 void test_helpers() {

@@ -1,6 +1,8 @@
 // SupRB C++ — rule discovery via novelty search (Heider et al. 2023, SN Computer Science).
 #pragma once
 
+#include <optional>
+
 #include "suprb/rule_discovery.hpp"
 
 namespace suprb::rd {
@@ -17,16 +19,31 @@ struct NoveltySearchType : Component {
     }
 };
 
-/// Minimal criteria NS: rules must match at least the min_examples_matched-th
-/// percentile (capped at 25 examples) of matched examples.
+/// Minimal criteria NS (MCNS, default of NoveltySearch): only rules that match
+/// enough training examples take part in the novelty computation and selection.
+///
+/// A rule r is kept if  |match set of r| >= min(P, minimum(r))  with
+///  - minimum(r): the absolute minimum. `min_examples_matched` if set; with
+///    "auto" (std::nullopt, the default) it is r.n_model_params(), the number
+///    of parameters of the rule's local model (regression: features + intercept).
+///    With fewer matched examples than parameters the local model is
+///    underdetermined and fits its own match set (almost) perfectly, so its
+///    error (and fitness) is overly optimistic. If a fixed value is preferred,
+///    15 is a good catch-all.
+///  - P: the `max_filtered_percentile`-th percentile (numpy linear interpolation)
+///    of the match counts of the current population. It lowers the requirement
+///    when many rules are small, so at most about max_filtered_percentile % of
+///    the population is filtered out and the population never becomes empty.
 struct MinimalCriteria : NoveltySearchType {
-    explicit MinimalCriteria(int min_examples_matched = 15) : min_examples_matched(min_examples_matched) {}
+    explicit MinimalCriteria(std::optional<size_t> min_examples_matched = std::nullopt,
+                             double max_filtered_percentile = 25.0);
     std::vector<RulePtr> filter_rules(const std::vector<RulePtr>& rules) const override;
+    /// minimum(r) as described above.
+    size_t minimum(const Rule& rule) const;
     std::string class_name() const override { return "suprb.optimizer.rule.ns.novelty_search_type.MinimalCriteria"; }
-    void write_params(Config& cfg, const std::string& prefix) const override {
-        cfg.add(prefix + "min_examples_matched", min_examples_matched);
-    }
-    int min_examples_matched;
+    void write_params(Config& cfg, const std::string& prefix) const override;
+    std::optional<size_t> min_examples_matched;  // std::nullopt: "auto"
+    double max_filtered_percentile;
 };
 
 /// Local competition NS: adds the share of the first `max_neighborhood_range`
@@ -124,6 +141,8 @@ struct NoveltyFitnessBiased : NoveltyCalculation {
 
 // ================================================================ optimizer
 /// (mu + lambda)-style novelty search that returns the `n_rules` most novel children.
+/// The default novelty calculation is minimal criteria NS (MinimalCriteria with the
+/// "auto" minimum); pass NoveltyCalculation(std::make_shared<NoveltySearchType>()) for plain NS.
 struct NoveltySearch : RuleDiscovery {
     NoveltySearch(size_t n_iter = 10, size_t mu = 16, size_t lmbda = 160, size_t roh = 15, size_t n_elitists = 10,
                   bool use_population_for_archive = false,
@@ -134,7 +153,8 @@ struct NoveltySearch : RuleDiscovery {
                   std::shared_ptr<RuleSelection> selection = std::make_shared<Random>(),
                   std::shared_ptr<RuleAcceptance> acceptance = std::make_shared<Variance>(),
                   std::shared_ptr<RuleConstraint> constraint = std::make_shared<CombinedConstraint>(),
-                  std::shared_ptr<NoveltyCalculation> novelty_calculation = std::make_shared<NoveltyCalculation>());
+                  std::shared_ptr<NoveltyCalculation> novelty_calculation =
+                      std::make_shared<NoveltyCalculation>(std::make_shared<MinimalCriteria>()));
 
     std::vector<RulePtr> optimize(const Matrix& X, const Vector& y, size_t n_rules) override;
 

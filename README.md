@@ -11,7 +11,7 @@ SupRB alternates between two independent optimizers:
 1. **Rule Discovery (RD)**: Adds `n_rules` new rules per iteration
    (interval condition + local ridge model) to a growing pool.
    Implemented are `rd::ES1xLambda` (1,λ-ES with `','`, `'+'`, `'&'`) and `rd::NoveltySearch`
-   (MinimalCriteria, LocalCompetition, ProgressiveMinimalCriteria,
+   (MinimalCriteria (default), LocalCompetition, ProgressiveMinimalCriteria,
    NoveltyFitnessPareto, NoveltyFitnessBiased; archive Novel/Random/None).
 2. **Solution Composition (SC)**: Selects a subset of the pool via a bit string;
    the selected rules are mixed into a global prediction. Implemented are
@@ -518,6 +518,36 @@ extended format that the Python package cannot load.
 
 ## Differences from the Python implementation
 
+- **Fixes in `'&'` and minimal criteria NS** (also proposed for the Python
+  reference as a separate patch; until it is merged, default ES and NS runs
+  differ from reference `master`):
+  - *ES `'&'`*: The stopping test now includes the newest child. A run stops only
+    if the oldest of the last `delay` parents is at least as fit as all of its
+    `delay` successors, the child just selected included. Previously that child
+    was ignored, so a run could stop and return the oldest parent while
+    discarding a fitter child. Without an early stop within `n_iter`
+    generations, `'&'` now returns the fittest parent of the run instead of the
+    last one. Since the test now runs in every generation (a generation without
+    a valid child keeps its parent), the returned rule is always the fittest
+    parent of the run. The minimum number of evaluations is unchanged.
+  - *MinimalCriteria*: The reference computed the threshold as
+    `min(percentile(counts, min_examples_matched), 25)`, i.e. the parameter
+    (15) acted as the percentile and the absolute minimum 25 was hard-coded,
+    contrary to its own comment. Now a rule is kept if it matches at least
+    `min(percentile(counts, max_filtered_percentile), minimum)` examples, where
+    `minimum` is `min_examples_matched` (an int) or, with `"auto"` (default),
+    the number of parameters of the rule's local model (regression: numeric
+    features + intercept, plus admitted categories beyond the first per
+    categorical feature; classification: classes − 1). With fewer matched
+    examples the local model is underdetermined. Defaults: `"auto"`,
+    `max_filtered_percentile=25`. A fixed `min_examples_matched=15` is a good
+    catch-all. **Old configurations**: an explicit `min_examples_matched` used to
+    be a percentile and is now an absolute minimum.
+  - *NS default*: `NoveltySearch` uses minimal criteria NS
+    (`NoveltyCalculation(MinimalCriteria())`) by default instead of plain NS.
+    Plain NS: `NoveltyCalculation(novelty_search_type=NoveltySearchType())`.
+    Model files store the novelty search type explicitly, so existing JSON
+    files load unchanged.
 - **ES rule discovery**: Each ES run keeps its original point covered. After initialization or
   mutation, only a numeric endpoint that excludes the origin is moved back to it; categorical
   masks retain the origin category. The configured constraint still applies: if it excludes

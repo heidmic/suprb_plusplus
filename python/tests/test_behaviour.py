@@ -105,6 +105,30 @@ def test_parameter_validation(data):
         small(n_iter=1).fit(X, y.reshape(-1, 1))
 
 
+def test_minimal_criteria_parameters(data):
+    from suprb_cpp.optimizer.rule.ns import NoveltySearch
+    from suprb_cpp.optimizer.rule.ns.novelty_calculation import NoveltyCalculation
+    from suprb_cpp.optimizer.rule.ns.novelty_search_type import MinimalCriteria, NoveltySearchType
+
+    X, y = data
+    # MCNS with the "auto" minimum is the default of NoveltySearch
+    default = NoveltySearch().novelty_calculation.novelty_search_type
+    assert isinstance(default, MinimalCriteria)
+    assert default.get_params() == dict(min_examples_matched="auto", max_filtered_percentile=25.0)
+
+    def ns(search_type):
+        return NoveltySearch(n_iter=2, lmbda=40, novelty_calculation=NoveltyCalculation(novelty_search_type=search_type))
+
+    for ok in (MinimalCriteria(), MinimalCriteria(15), MinimalCriteria(0, 10.0), MinimalCriteria("auto", 50),
+               NoveltySearchType()):
+        m = small(rule_discovery=ns(ok), n_iter=2).fit(X, y)
+        assert m.elitist_ is not None
+    for bad in (MinimalCriteria(-1), MinimalCriteria("all"), MinimalCriteria(1.5), MinimalCriteria("auto", 101),
+                MinimalCriteria("auto", -1)):
+        with pytest.raises(ValueError):
+            small(rule_discovery=ns(bad), n_iter=1).fit(X, y)
+
+
 def test_not_fitted():
     m = small()
     for call in (lambda: m.predict(np.zeros((2, 2))), lambda: m.pool_, lambda: m.elitist_, lambda: m.step_,
