@@ -14,8 +14,12 @@ namespace suprb::rd {
 ///
 ///  ','  replace the parent by the best child in every generation
 ///  '+'  the parent competes with its children
-///  '&'  like ',', but the last `delay` parents are archived; if none of them
-///       improved on the oldest one, the oldest is returned (early stop).
+///  '&'  like ',', but the last `delay` parents are archived. If the oldest of
+///       them is at least as fit as all of its `delay` successors (the newer
+///       parents and the child just selected), the run stops early and returns
+///       that oldest parent. Without an early stop within n_iter generations,
+///       the fittest parent of the run is returned (not the last one). In both
+///       cases the result is the fittest parent the run produced.
 struct ES1xLambda : RuleDiscovery {
     ES1xLambda(size_t n_iter = 10000, size_t lmbda = 20, char op = '&', size_t delay = 146,
                std::shared_ptr<RuleOriginGeneration> origin_generation = std::make_shared<SquaredError>(),

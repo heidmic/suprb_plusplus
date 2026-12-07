@@ -41,11 +41,29 @@ std::vector<RulePtr> MinimalCriteria::filter_rules(const std::vector<RulePtr>& r
     std::vector<double> counts;
     counts.reserve(rules.size());
     for (const auto& r : rules) counts.push_back(static_cast<double>(r->match_idx.size()));
-    const double threshold = std::min(percentile(counts, min_examples_matched), 25.0);
+    const double cap = percentile(counts, max_filtered_percentile);
     std::vector<RulePtr> out;
-    for (const auto& r : rules)
-        if (static_cast<double>(r->match_idx.size()) >= threshold) out.push_back(r);
+    for (const auto& r : rules) {
+        const double required = std::min(cap, static_cast<double>(minimum(*r)));
+        if (static_cast<double>(r->match_idx.size()) >= required) out.push_back(r);
+    }
     return out;
+}
+
+MinimalCriteria::MinimalCriteria(std::optional<size_t> min_examples_matched, double max_filtered_percentile)
+    : min_examples_matched(min_examples_matched), max_filtered_percentile(max_filtered_percentile) {
+    if (!(max_filtered_percentile >= 0.0 && max_filtered_percentile <= 100.0))
+        throw std::invalid_argument("MinimalCriteria: max_filtered_percentile must be in [0, 100]");
+}
+
+size_t MinimalCriteria::minimum(const Rule& rule) const {
+    return min_examples_matched ? *min_examples_matched : rule.n_model_params();
+}
+
+void MinimalCriteria::write_params(Config& cfg, const std::string& prefix) const {
+    if (min_examples_matched) cfg.add(prefix + "min_examples_matched", *min_examples_matched);
+    else cfg.add(prefix + "min_examples_matched", "auto");
+    cfg.add(prefix + "max_filtered_percentile", max_filtered_percentile);
 }
 
 // Share of the (up to) max_neighborhood_range first rules that are fitter than `rule`.

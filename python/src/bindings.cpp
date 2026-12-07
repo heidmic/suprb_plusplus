@@ -85,6 +85,19 @@ public:
         if (v < 0) fail(k, "must be >= 0, got " + std::to_string(v));
         return static_cast<size_t>(v);
     }
+    /// A count (int >= 0) or the string "auto" (-> std::nullopt).
+    std::optional<size_t> count_or_auto(const char* k, std::optional<size_t> def) {
+        auto v = take(k);
+        if (!v) return def;
+        if (py::isinstance<py::str>(*v)) {
+            if (py::cast<std::string>(*v) != "auto") fail(k, "expected an int >= 0 or 'auto'");
+            return std::nullopt;
+        }
+        if (!is_int(*v)) fail(k, "expected an int >= 0 or 'auto', got " + py_type(*v));
+        const long long n = py::cast<long long>(*v);
+        if (n < 0) fail(k, "must be >= 0, got " + std::to_string(n));
+        return static_cast<size_t>(n);
+    }
     bool boolean(const char* k, bool def) {
         auto v = take(k);
         if (!v) return def;
@@ -378,8 +391,11 @@ const std::map<std::string, Factory>& registry() {
         // ---------------------------------------------------------------- novelty search
         r[R + "ns.novelty_search_type.NoveltySearchType"] = no_params<rd::NoveltySearchType>();
         r[R + "ns.novelty_search_type.MinimalCriteria"] = [](Spec& s) -> std::shared_ptr<Component> {
-            return std::make_shared<rd::MinimalCriteria>(
-                static_cast<int>(s.integer("min_examples_matched", rd::MinimalCriteria().min_examples_matched)));
+            const rd::MinimalCriteria d;
+            const auto minimum = s.count_or_auto("min_examples_matched", d.min_examples_matched);
+            const double percentile = s.real("max_filtered_percentile", d.max_filtered_percentile);
+            if (!(percentile >= 0.0 && percentile <= 100.0)) s.fail("max_filtered_percentile", "must be in [0, 100]");
+            return std::make_shared<rd::MinimalCriteria>(minimum, percentile);
         };
         r[R + "ns.novelty_search_type.LocalCompetition"] = [](Spec& s) -> std::shared_ptr<Component> {
             return std::make_shared<rd::LocalCompetition>(

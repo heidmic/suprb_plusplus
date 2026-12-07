@@ -254,9 +254,37 @@ class NoveltySearchType(Component):
 
 
 class MinimalCriteria(NoveltySearchType):
+    """Minimal criteria novelty search (MCNS), the default of :class:`NoveltySearch`.
+
+    A rule takes part in the novelty computation and selection only if it
+    matches at least ``min(P, minimum)`` training examples:
+
+    - ``minimum`` is the absolute minimum. An int sets it directly; with
+      ``"auto"`` (default) it is the number of parameters of the rule's local
+      model (regression: numeric features + intercept, plus admitted
+      categories beyond the first per categorical feature; classification:
+      number of classes - 1). With fewer matched examples than parameters the
+      local model is underdetermined and fits its own match set (almost)
+      perfectly, so its error is overly optimistic. If a fixed value is
+      preferred, 15 is a good catch-all.
+    - ``P`` is the ``max_filtered_percentile``-th percentile of the match
+      counts in the current population. It lowers the requirement when many
+      rules are small, so at most about ``max_filtered_percentile`` % of the
+      population is filtered out.
+
+    Parameters
+    ----------
+    min_examples_matched: int >= 0 or "auto", default="auto"
+    max_filtered_percentile: float in [0, 100], default=25
+    """
+
     _suprb_name = "suprb.optimizer.rule.ns.novelty_search_type.MinimalCriteria"
 
-    def __init__(self, min_examples_matched: int = 15):
+    def __init__(
+        self,
+        min_examples_matched="auto",
+        max_filtered_percentile: float = 25.0,
+    ):
         self._store(locals())
 
 
@@ -328,7 +356,11 @@ class ES1xLambda(Component):
 
 
 class NoveltySearch(Component):
-    """Novelty search for rule discovery (incl. minimal criteria / local competition variants)."""
+    """Novelty search for rule discovery (incl. minimal criteria / local competition variants).
+
+    The default ``novelty_calculation`` uses minimal criteria NS (:class:`MinimalCriteria`);
+    pass ``NoveltyCalculation(novelty_search_type=NoveltySearchType())`` for plain NS.
+    """
 
     _suprb_name = "suprb.optimizer.rule.ns.ns.NoveltySearch"
 
@@ -349,7 +381,7 @@ class NoveltySearch(Component):
         selection=Random(),
         acceptance=Variance(),
         constraint=CombinedConstraint(clip=Clip(), min_range=MinRange()),
-        novelty_calculation=NoveltyCalculation(),
+        novelty_calculation=NoveltyCalculation(novelty_search_type=MinimalCriteria()),
     ):
         self._store(locals())
 

@@ -2,6 +2,7 @@
 // optionally with category sets for categorical features (see features.hpp).
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -115,6 +116,20 @@ public:
     }
     /// Volume of the input space this rule's volume is normalised by.
     double space_volume() const { return suprb::space_volume(*input_space, schema.get()); }
+
+    /// Number of free parameters of the local model (at least 1).
+    /// Regression: one coefficient per numeric feature, plus one per admitted
+    /// category beyond the first of every categorical feature (the one-hot block
+    /// of the admitted categories is collinear with the intercept), plus the
+    /// intercept. Classification: n_classes - 1 free class frequencies.
+    size_t n_model_params() const {
+        if (n_classes > 0) return std::max<size_t>(1, n_classes - 1);
+        size_t n = model.fit_intercept ? 1 : 0;
+        if (!schema) return std::max<size_t>(1, n + bounds.dims());
+        n += schema->numeric.size();
+        for (const auto& m : categories) n += m.count() > 0 ? m.count() - 1 : 0;
+        return std::max<size_t>(1, n);
+    }
 
     double predict_row(const double* x) const {
         if (!schema) return model.predict_row(x);

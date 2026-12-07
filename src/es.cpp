@@ -51,9 +51,15 @@ std::vector<RulePtr> ES1xLambda::optimize(const Matrix& X, const Vector& y, size
 // One (1, lambda)-ES run per start rule. Operators:
 //   ','  the best child always replaces the parent,
 //   '+'  the parent competes with its children,
-//   '&'  like ',' but stops once the last `delay` elitists brought no improvement
-//        over the oldest one; that oldest elitist is returned.
-// Children that do not match any training sample are discarded.
+//   '&'  like ',', but keeps a window of the last `delay` parents and stops as soon
+//        as the oldest of them is at least as fit as all of its `delay` successors
+//        (the newer parents in the window and the child just selected); that oldest
+//        parent is returned. Without an early stop the fittest parent of the whole
+//        run is returned instead of the last one, so '&' always returns the best
+//        parent it found (an early stop returns that one as well, see below).
+// Children that do not match any training sample are discarded. A generation without
+// any valid child keeps its parent; for '&' that parent counts as the generation's
+// child, so the stopping test runs in every generation.
 RulePtr ES1xLambda::optimize_single(const Matrix& X, const Vector& y, RulePtr initial_rule, Vector origin,
                                     Rng& rng) const {
     if (origin.size() != initial_rule->bounds.dims() || origin.size() != X.cols)
@@ -84,7 +90,8 @@ RulePtr ES1xLambda::optimize_single(const Matrix& X, const Vector& y, RulePtr in
 
     fit_at_origin(*initial_rule);
     RulePtr elitist_rule = std::move(initial_rule);
-    std::deque<RulePtr> elitists;  // sliding window of the last `delay` elitists, only for '&'
+    std::deque<RulePtr> elitists;  // sliding window of the last `delay` parents, only for '&'
+    RulePtr best_parent = elitist_rule;  // '&': fittest parent so far (ties: the earliest)
 
     std::vector<RulePtr> children;
     children.reserve(lmbda + 1);
@@ -100,22 +107,27 @@ RulePtr ES1xLambda::optimize_single(const Matrix& X, const Vector& y, RulePtr in
             fit_at_origin(*child);
             if (child->is_fitted && child->experience > 0) children.push_back(std::move(child));
         }
-        if (children.empty()) continue;
+        if (!children.empty()) {
+            if (op == '+') children.push_back(elitist_rule);
+            elitist_rule = (*selection)(children, rng, 1).at(0);
+        }
+        if (op != '&') continue;
 
-        if (op == '+') children.push_back(elitist_rule);
-        elitist_rule = (*selection)(children, rng, 1).at(0);
-
-        if (op == '&' && elitists.size() == delay) {
+        if (elitist_rule->fitness > best_parent->fitness) best_parent = elitist_rule;
+        if (elitists.size() == delay) {
+            // Stop if the oldest parent is at least as fit as all `delay` successors: the
+            // other parents in the window and the newest child (the next parent). Because
+            // this test runs in every generation, every earlier parent was the oldest once
+            // and was beaten by a successor, so the returned parent is the fittest of the run.
             const double oldest = elitists.front()->fitness;
             const bool no_improvement =
-                std::all_of(elitists.begin(), elitists.end(), [&](const RulePtr& e) { return e->fitness <= oldest; });
-            if (no_improvement) {
-                elitist_rule = elitists.front();
-                break;
-            }
+                elitist_rule->fitness <= oldest &&
+                std::all_of(std::next(elitists.begin()), elitists.end(),
+                            [&](const RulePtr& e) { return e->fitness <= oldest; });
+            if (no_improvement) return elitists.front();
         }
     }
-    return elitist_rule;
+    return op == '&' ? best_parent : elitist_rule;
 }
 
 void ES1xLambda::write_params(Config& cfg, const std::string& prefix) const {

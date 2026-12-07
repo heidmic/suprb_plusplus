@@ -1,6 +1,7 @@
 // SupRB C++ — unit tests of the individual components (rule discovery
 // operators, novelty search, JSON, input validation, console output) and a
 // smoke test over every rule-discovery configuration.
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <iostream>
@@ -191,6 +192,57 @@ void test_es_origin() {
     CHECK_THROWS(clipped.optimize(one, target, 1), std::invalid_argument);
 }
 
+// ---------------------------------------------------------------- '&' operator
+/// Children keep the parent's box; `novelty_score` (unused by ES) counts the generation.
+struct GenerationMutation : rd::RuleMutation {
+    GenerationMutation() : rd::RuleMutation(0.0) {}
+    RulePtr operator()(const Rule& rule, Rng&) const override {
+        auto child = rule.clone();
+        child->novelty_score = rule.novelty_score + 1.0;
+        return child;
+    }
+    void mutate(Rule&, Rng&, double) const override {}
+    std::string class_name() const override { return "test.GenerationMutation"; }
+};
+
+/// Fitness of generation g is script[g] (0 beyond the script).
+struct ScriptedFitness : RuleFitness {
+    explicit ScriptedFitness(std::vector<double> script) : script(std::move(script)) {}
+    double operator()(const Rule& rule) const override {
+        const auto g = static_cast<size_t>(rule.novelty_score);
+        return g < script.size() ? script[g] : 0.0;
+    }
+    std::string class_name() const override { return "test.ScriptedFitness"; }
+    std::vector<double> script;
+};
+
+/// Runs '&' with lambda = 1 and returns the generation of the returned parent.
+size_t run_and(const Matrix& X, const Vector& y, size_t n_iter, size_t delay, std::vector<double> script) {
+    rd::ES1xLambda es(n_iter, 1, '&', delay);
+    es.mutation = std::make_shared<GenerationMutation>();
+    es.set_bounds_if_missing(kSpace);
+    auto start = std::make_shared<Rule>(box({-1.0}, {1.0}), kSpace, Ridge(0.01),
+                                        std::make_shared<ScriptedFitness>(std::move(script)));
+    Rng rng(3);
+    return static_cast<size_t>(es.optimize_single(X, y, start, Vector{0.0}, rng)->novelty_score);
+}
+
+void test_es_and(const Matrix& X, const Vector& y) {
+    // Window [5, 4, 3], newest child 9: no stop, because the child beats the oldest
+    // parent (before the fix the run stopped here, returned 5 and discarded the 9).
+    // The run stops when 9 is the oldest and its successors 1, 1, 1 do not beat it.
+    CHECK(run_and(X, y, 50, 3, {5, 4, 3, 9, 1, 1, 1}) == 3);
+    // No improvement at all: stop after `delay` generations with the start rule.
+    CHECK(run_and(X, y, 50, 3, {5, 4, 3, 2, 1}) == 0);
+    // Ties count as no improvement; the oldest (earliest) parent is returned.
+    CHECK(run_and(X, y, 50, 2, {5, 5, 5}) == 0);
+    // No early stop within n_iter: the fittest parent of the run (generation 3),
+    // not the last one (generation 4, fitness 0).
+    CHECK(run_and(X, y, 4, 3, {1, 2, 3, 10, 0}) == 3);
+    // Without stop and with the last parent being the best, the last one is returned.
+    CHECK(run_and(X, y, 4, 3, {1, 2, 3, 4, 5}) == 4);
+}
+
 void test_inits() {
     Rng rng(2);
     const Vector mean{0.25};
@@ -324,13 +376,64 @@ void test_novelty(const Matrix& X, const Vector& y) {
     std::vector<RulePtr> rules;
     for (int i = 0; i < 12; ++i) rules.push_back(make_rule(-1.0 + 0.15 * i, -0.6 + 0.15 * i, X, y));
 
-    // MinimalCriteria keeps rules that match at least min(percentile, 25) examples
-    rd::MinimalCriteria mc(50);
-    for (const auto& r : mc.filter_rules(rules)) CHECK(r->match_idx.size() >= 1);
-    rd::MinimalCriteria strict(100);
-    size_t max_matched = 0;
-    for (const auto& r : rules) max_matched = std::max(max_matched, r->match_idx.size());
-    for (const auto& r : strict.filter_rules(rules)) CHECK(r->match_idx.size() >= std::min<size_t>(max_matched, 25));
+    // MinimalCriteria (MCNS): r is kept iff |match(r)| >= min(P, minimum(r)), with P the
+    // max_filtered_percentile-th percentile (numpy linear interpolation) of the match counts.
+    std::vector<RulePtr> sized;
+    for (int i = 0; i < 12; ++i) sized.push_back(make_rule(-1.0, -1.0 + 0.01 * (i * i + 1), X, y));
+    auto percentile_of = [](std::vector<double> v, double q) {
+        std::sort(v.begin(), v.end());
+        const double pos = q / 100.0 * static_cast<double>(v.size() - 1);
+        const size_t lo = static_cast<size_t>(std::floor(pos)), hi = std::min(lo + 1, v.size() - 1);
+        return v[lo] + (v[hi] - v[lo]) * (pos - static_cast<double>(lo));
+    };
+    std::vector<double> counts;
+    for (const auto& r : sized) counts.push_back(static_cast<double>(r->match_idx.size()));
+    auto expected = [&](const rd::MinimalCriteria& mc) {
+        const double cap = percentile_of(counts, mc.max_filtered_percentile);
+        std::vector<RulePtr> out;
+        for (const auto& r : sized)
+            if (static_cast<double>(r->match_idx.size()) >= std::min(cap, static_cast<double>(mc.minimum(*r))))
+                out.push_back(r);
+        return out;
+    };
+    const double p25 = percentile_of(counts, 25.0);
+    CHECK(counts.front() < 5.0 && p25 > 5.0 && p25 < 15.0);  // the data makes both bounds matter
+
+    const rd::MinimalCriteria mc_auto;  // default: "auto" (= number of model parameters), 25 %
+    CHECK(!mc_auto.min_examples_matched && mc_auto.max_filtered_percentile == 25.0);
+    CHECK(sized[0]->n_model_params() == 2);  // one feature + intercept
+    CHECK(mc_auto.minimum(*sized[0]) == 2);
+    for (const auto& r : mc_auto.filter_rules(sized)) CHECK(r->match_idx.size() >= 2);
+    CHECK(mc_auto.filter_rules(sized) == expected(mc_auto));
+
+    // a fixed minimum below the percentile is the threshold ...
+    const rd::MinimalCriteria mc5(5);
+    CHECK(mc5.minimum(*sized[0]) == 5);
+    const auto kept5 = mc5.filter_rules(sized);
+    CHECK(kept5 == expected(mc5));
+    for (const auto& r : sized)
+        CHECK((std::find(kept5.begin(), kept5.end(), r) != kept5.end()) == (r->match_idx.size() >= 5));
+    // ... a minimum above it is capped, so at most ~25 % of the population is filtered
+    const rd::MinimalCriteria mc_big(1000);
+    CHECK(mc_big.filter_rules(sized) == expected(mc_big));
+    CHECK(mc_big.filter_rules(sized).size() >= 9);
+    for (const auto& r : mc_big.filter_rules(sized)) CHECK(static_cast<double>(r->match_idx.size()) >= p25);
+    CHECK(rd::MinimalCriteria(1000, 0.0).filter_rules(sized).size() == sized.size());
+    CHECK(rd::MinimalCriteria(0).filter_rules(sized).size() == sized.size());
+    CHECK_THROWS(rd::MinimalCriteria(std::nullopt, 101.0), std::invalid_argument);
+    CHECK_THROWS(rd::MinimalCriteria(std::nullopt, -1.0), std::invalid_argument);
+
+    // parameter count of the local model
+    Rule no_intercept(box({-1.0}, {1.0}), kSpace, Ridge(0.01, false), nullptr);
+    CHECK(no_intercept.n_model_params() == 1);
+    Rule three_classes(box({-1.0}, {1.0}), kSpace, Ridge(0.01), nullptr);
+    three_classes.n_classes = 3;
+    CHECK(three_classes.n_model_params() == 2);
+
+    // NoveltySearch uses MCNS with the "auto" minimum by default
+    const auto default_type =
+        std::dynamic_pointer_cast<rd::MinimalCriteria>(rd::NoveltySearch().novelty_calculation->novelty_search_type);
+    CHECK(default_type && !default_type->min_examples_matched);
 
     rd::LocalCompetition lc(4);
     size_t fitter = 0;
@@ -841,6 +944,7 @@ int main() {
 
     test_mutations(X, y);
     test_es_origin();
+    test_es_and(X, y);
     test_inits();
     test_origins(X, y);
     test_selections(X, y);
