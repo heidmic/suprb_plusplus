@@ -57,12 +57,27 @@ void SupRB::message(FitMessage::Level level, const std::string& text) {
 }
 
 // Appends one history entry describing the current SC elitist and the pool.
-void SupRB::record(const Vector& y, size_t requested, size_t accepted, double rd_s, double sc_s) {
+size_t SupRB::total_rd_candidates() const {
+    size_t n = initial_counters_.candidates;
+    for (const auto& r : history_) n += r.rd_candidates;
+    return n;
+}
+
+size_t SupRB::total_rd_fits() const {
+    size_t n = initial_counters_.fits;
+    for (const auto& r : history_) n += r.rd_fits;
+    return n;
+}
+
+void SupRB::record(const Vector& y, size_t requested, size_t accepted, const rd::RdCounters& counters, double rd_s,
+                   double sc_s) {
     IterationRecord r;
     r.iteration = step_;
     r.pool_size = pool_->size();
     r.rules_requested = requested;
     r.rules_accepted = accepted;
+    r.rd_candidates = counters.candidates;
+    r.rd_fits = counters.fits;
     r.rd_seconds = rd_s;
     r.sc_seconds = sc_s;
     r.early_stopping_counter = early_stopping_counter_;
@@ -153,6 +168,8 @@ SupRB& SupRB::fit(const Matrix& X, const Vector& y) {
     messages_.clear();
     stop_reason_.clear();
     initial_rules_accepted_ = 0;
+    initial_counters_ = {};
+    last_counters_ = {};
     y_variance_ = variance_of(y);
     elitist_ = Solution({}, nullptr, std::make_shared<ErrorExperienceHeuristic>(), std::make_shared<PseudoBIC>());
     elitist_.fitness = 0.0;
@@ -229,6 +246,7 @@ SupRB& SupRB::fit(const Matrix& X, const Vector& y) {
     if (n_initial_rules > 0) {
         if (guarded([&] { discover_rules(X, y, /*initial=*/true); })) return *this;
         initial_rules_accepted_ = last_accepted_;
+        initial_counters_ = last_counters_;
     }
 
     stop_reason_ = "completed";
@@ -252,7 +270,7 @@ SupRB& SupRB::fit(const Matrix& X, const Vector& y) {
         }
         // Counter is updated before recording, so history shows the state that decided the stop.
         const bool early = check_early_stopping();
-        record(y, n_rules, last_accepted_, rd_s, sc_s);
+        record(y, n_rules, last_accepted_, last_counters_, rd_s, sc_s);
         if (on_iteration) on_iteration(*this, step_);
 
         if (early) {
@@ -305,7 +323,17 @@ void SupRB::discover_rules(const Matrix& X, const Vector& y, bool initial) {
 
     rule_discovery->elitist = solution_composition->elitist();
     rule_discovery->seed = initial ? initial_rule_seed_ : rule_discovery_seeds_.at(step_);
+    rule_discovery->counters = {};
+    rule_discovery->warnings.clear();
     std::vector<RulePtr> new_rules = rule_discovery->optimize(X, y, n);
+    last_counters_ = rule_discovery->counters;
+    for (const auto& w : rule_discovery->warnings) {
+        // Budget warnings repeat in every iteration: report each text once per fit.
+        const bool known = std::any_of(messages_.begin(), messages_.end(), [&](const FitMessage& m) {
+            return m.level == FitMessage::Level::Warning && m.text == w;
+        });
+        if (!known) message(FitMessage::Level::Warning, w);
+    }
     rule_discovery->elitist = nullptr;  // points into SC state that is about to change
 
     last_accepted_ = new_rules.size();

@@ -2,6 +2,7 @@
 #pragma once
 
 #include <optional>
+#include <typeinfo>
 
 #include "suprb/rule_discovery.hpp"
 
@@ -14,6 +15,9 @@ struct NoveltySearchType : Component {
     virtual double local_competition(const Rule& /*rule*/, const std::vector<RulePtr>& /*rules*/) const {
         return 0.0;
     }
+    /// Does this type read fitness or error? False only for the basic type itself and
+    /// for overrides that say so, so a new subclass requires fitness by default.
+    virtual bool requires_fitness() const { return typeid(*this) != typeid(NoveltySearchType); }
     std::string class_name() const override {
         return "suprb.optimizer.rule.ns.novelty_search_type.NoveltySearchType";
     }
@@ -40,6 +44,7 @@ struct MinimalCriteria : NoveltySearchType {
     std::vector<RulePtr> filter_rules(const std::vector<RulePtr>& rules) const override;
     /// minimum(r) as described above.
     size_t minimum(const Rule& rule) const;
+    bool requires_fitness() const override { return false; }  // match counts only
     std::string class_name() const override { return "suprb.optimizer.rule.ns.novelty_search_type.MinimalCriteria"; }
     void write_params(Config& cfg, const std::string& prefix) const override;
     std::optional<size_t> min_examples_matched;  // std::nullopt: "auto"
@@ -62,21 +67,26 @@ struct LocalCompetition : NoveltySearchType {
 struct Archive : Component {
     /// Add `n` of `rules` to the archive.
     virtual void add(std::vector<RulePtr>& archive, std::vector<RulePtr> rules, size_t n, Rng& rng) const = 0;
+    /// Does adding read fitness or error? Default true (see NoveltySearchType).
+    virtual bool requires_fitness() const { return true; }
 };
 
 /// Adds the n most novel rules (ties: higher experience).
 struct ArchiveNovel : Archive {
     void add(std::vector<RulePtr>&, std::vector<RulePtr>, size_t, Rng&) const override;
+    bool requires_fitness() const override { return false; }  // novelty and experience
     std::string class_name() const override { return "suprb.optimizer.rule.ns.archive.ArchiveNovel"; }
 };
 
 struct ArchiveRandom : Archive {
     void add(std::vector<RulePtr>&, std::vector<RulePtr>, size_t, Rng&) const override;
+    bool requires_fitness() const override { return false; }
     std::string class_name() const override { return "suprb.optimizer.rule.ns.archive.ArchiveRandom"; }
 };
 
 struct ArchiveNone : Archive {
     void add(std::vector<RulePtr>&, std::vector<RulePtr>, size_t, Rng&) const override {}
+    bool requires_fitness() const override { return false; }
     std::string class_name() const override { return "suprb.optimizer.rule.ns.archive.ArchiveNone"; }
 };
 
@@ -95,6 +105,13 @@ struct NoveltyCalculation : Component {
     virtual std::vector<RulePtr> operator()(const std::vector<RulePtr>& rules,
                                             const std::vector<RulePtr>& archive_rules) const;
     virtual double novelty_from_distances(const Rule& rule, std::vector<double>& distances) const;
+    /// Does the novelty calculation (incl. its type and archive) read fitness or error?
+    /// The basic calculation does not; every subclass does unless it overrides this
+    /// (ProgressiveMinimalCriteria, NoveltyFitnessPareto, NoveltyFitnessBiased do).
+    virtual bool requires_fitness() const {
+        return typeid(*this) != typeid(NoveltyCalculation) || novelty_search_type->requires_fitness() ||
+               archive->requires_fitness();
+    }
 
     std::string class_name() const override { return "suprb.optimizer.rule.ns.novelty_calculation.NoveltyCalculation"; }
     void write_params(Config& cfg, const std::string& prefix) const override;
@@ -143,6 +160,26 @@ struct NoveltyFitnessBiased : NoveltyCalculation {
 /// (mu + lambda)-style novelty search that returns the `n_rules` most novel children.
 /// The default novelty calculation is minimal criteria NS (MinimalCriteria with the
 /// "auto" minimum); pass NoveltyCalculation(std::make_shared<NoveltySearchType>()) for plain NS.
+///
+/// Children are created in pairs (crossover), so every generation produces
+/// lambda_eff = 2 * floor(lmbda / 2) candidates; one call costs
+/// rd_candidates = mu + n_iter * lambda_eff.
+///
+/// `budget_per_rule` (C++ extension, optional): fixes the number of candidates per
+/// requested rule instead of n_iter. Every call computes
+///     n_iter = max(1, ceil((n_rules * budget_per_rule - mu) / lambda_eff))
+/// from its own n_rules (also the initial call with n_initial_rules); `n_iter` is
+/// then ignored. The budget is met exactly up to rounding to whole generations
+/// (at most lambda_eff - 1 more); a warning is issued if lmbda is odd or one
+/// generation already exceeds n_rules * budget_per_rule.
+///
+/// Only matching: if no component requires fitness (requires_fitness() is false)
+/// and use_population_for_archive is off, children are only matched (Rule::match),
+/// not fitted; the rules offered to the final selection are fitted before it. The
+/// result is identical to fitting every child; rd_fits is typically much lower. With
+/// use_population_for_archive nearly every child is offered, and fitting them only
+/// at the end would lose the reuse of their parents' models, so children are
+/// fitted.
 struct NoveltySearch : RuleDiscovery {
     NoveltySearch(size_t n_iter = 10, size_t mu = 16, size_t lmbda = 160, size_t roh = 15, size_t n_elitists = 10,
                   bool use_population_for_archive = false,
@@ -154,9 +191,19 @@ struct NoveltySearch : RuleDiscovery {
                   std::shared_ptr<RuleAcceptance> acceptance = std::make_shared<Variance>(),
                   std::shared_ptr<RuleConstraint> constraint = std::make_shared<CombinedConstraint>(),
                   std::shared_ptr<NoveltyCalculation> novelty_calculation =
-                      std::make_shared<NoveltyCalculation>(std::make_shared<MinimalCriteria>()));
+                      std::make_shared<NoveltyCalculation>(std::make_shared<MinimalCriteria>()),
+                  std::optional<size_t> budget_per_rule = std::nullopt);
 
     std::vector<RulePtr> optimize(const Matrix& X, const Vector& y, size_t n_rules) override;
+
+    /// Do selection or novelty calculation read fitness?
+    bool requires_fitness() const;
+    /// Are children only matched (see above)?
+    bool only_matches() const { return !use_population_for_archive && !requires_fitness(); }
+    /// Generations of a call that requests n_rules rules (n_iter or from budget_per_rule).
+    size_t generations(size_t n_rules) const;
+    /// Candidates per generation: 2 * floor(lmbda / 2).
+    size_t lambda_eff() const { return 2 * (lmbda / 2); }
 
     std::string class_name() const override { return "suprb.optimizer.rule.ns.ns.NoveltySearch"; }
     RuleMutation* rule_mutation() const override { return mutation.get(); }
@@ -168,6 +215,7 @@ struct NoveltySearch : RuleDiscovery {
     std::shared_ptr<RuleMutation> mutation;
     std::shared_ptr<RuleSelection> selection;
     std::shared_ptr<NoveltyCalculation> novelty_calculation;
+    std::optional<size_t> budget_per_rule;  // std::nullopt: use n_iter
 
 private:
     /// Score `rules` by novelty, add `n_archive` of them to the archive (all of

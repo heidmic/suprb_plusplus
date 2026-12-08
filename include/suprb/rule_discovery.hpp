@@ -87,8 +87,15 @@ struct RuleInit : Component {
         : fitness(fitness ? fitness : std::make_shared<VolumeWu>()), model(model_alpha) {}
 
     /// New (unfitted) rule around `mean` (uniform in `bounds` if empty).
-    /// With a feature schema, every category mask starts as {category of mean}.
+    /// With a feature schema, every category mask starts as {category of mean};
+    /// sample_rule() may then widen it.
     RulePtr operator()(Rng& rng, const Vector* mean = nullptr) const;
+    /// Unfitted rule with the given genotype and this initialisation's components
+    /// (input space, local model, fitness, task, schema).
+    RulePtr make_rule(Bounds b, std::vector<CategoryMask> categories = {}) const;
+    /// Sample the genotype of `rule` around `mean` (default: sample_bounds on the
+    /// numeric bounds, category masks stay {category of mean}).
+    virtual void sample_rule(Rule& rule, const Vector& mean, Rng& rng) const { sample_bounds(rule.bounds, mean, rng); }
     virtual void sample_bounds(Bounds& b, const Vector& mean, Rng& rng) const = 0;
     void write_params(Config& cfg, const std::string& prefix) const override;
 
@@ -126,6 +133,54 @@ struct HalfnormInit : RuleInit {
     void write_params(Config& cfg, const std::string& prefix) const override;
     double sigma;
 };
+
+/// Uninformed box around the origin with a drawn share of the input space
+/// (C++ extension, for random search baselines).
+///
+/// Per rule: target share c ~ U(0, 1] of the input-space volume and weights
+/// p ~ Dirichlet(1, ..., 1) over all features. Feature i gets the relative
+/// width c^p_i (the product over all features is c):
+///  - numeric: width c^p_i * (upper_i - lower_i) of the input space, placed
+///    uniformly such that it contains the origin; an interval reaching beyond
+///    the input space is shifted back inside (width and origin are kept);
+///  - categorical (k categories): m = stochastic rounding of c^p_i * k, at
+///    least 1; the origin's category plus m - 1 others drawn uniformly.
+/// Without a schema all features are numeric.
+struct TargetVolumeInit : RuleInit {
+    using RuleInit::RuleInit;
+    void sample_rule(Rule& rule, const Vector& mean, Rng& rng) const override;
+    void sample_bounds(Bounds& b, const Vector& mean, Rng& rng) const override;
+    std::string class_name() const override { return "suprb_cpp.rule.initialization.TargetVolumeInit"; }
+};
+
+/// Sensitivity variant of TargetVolumeInit: independent offsets per feature
+/// (C++ extension). Numeric: [o - u1 * R/2, o + u2 * R/2] with u1, u2 ~ U(0, 1)
+/// and R the input-space width, shifted back inside like TargetVolumeInit.
+/// Categorical: relative width (u1 + u2) / 2 (the numeric distribution), m by
+/// stochastic rounding of that share * k, at least 1, origin category included.
+/// Note: the covered volume share shrinks exponentially with the dimension.
+struct UniformOffsetInit : RuleInit {
+    using RuleInit::RuleInit;
+    void sample_rule(Rule& rule, const Vector& mean, Rng& rng) const override;
+    void sample_bounds(Bounds& b, const Vector& mean, Rng& rng) const override;
+    std::string class_name() const override { return "suprb_cpp.rule.initialization.UniformOffsetInit"; }
+};
+
+// ================================================================ novelty-based final selection
+/// Final selection by novelty shared by NoveltySearch and RandomSearch.
+///
+/// The candidates (match bitsets over `n_samples` training samples, with their
+/// fitness) are ordered by fitness (descending, stable). Every candidate's score
+/// is its Hamming distance to the nearest rule of `pool` (infinite for an empty
+/// pool). Up to `n_select` times the candidate with the largest score is chosen
+/// (ties: the fitter / earlier one) and all scores are updated with the distance
+/// to it; candidates are never compared with each other before one of them is
+/// chosen. Stops early when the largest score is 0 (only match sets that are
+/// already present remain). Returns indices into `bits` in selection order.
+/// The result does not depend on n_jobs.
+std::vector<size_t> select_novel(const std::vector<const std::vector<uint64_t>*>& bits,
+                                 const std::vector<double>& fitness, const Pool& pool, size_t n_samples,
+                                 size_t n_select, int n_jobs = 1);
 
 // ================================================================ mutation
 /// Mutation of the category masks of a rule (applied after the numeric mutation).
@@ -242,6 +297,10 @@ struct SigmaRange : RuleMutation {
 // ================================================================ selection
 struct RuleSelection : Component {
     virtual std::vector<RulePtr> operator()(const std::vector<RulePtr>& rules, Rng& rng, size_t size = 1) const = 0;
+    /// Does this selection read fitness or error? Default true, so a new selection
+    /// never runs on unfitted rules by accident (NoveltySearch only matches its
+    /// children if no component requires fitness).
+    virtual bool requires_fitness() const { return true; }
 };
 
 /// The `size` fittest rules (descending, stable).
@@ -265,6 +324,7 @@ struct NondominatedSort : RuleSelection {
 /// Uniform, with replacement (default for NS).
 struct Random : RuleSelection {
     std::vector<RulePtr> operator()(const std::vector<RulePtr>&, Rng&, size_t) const override;
+    bool requires_fitness() const override { return false; }
     std::string class_name() const override { return "suprb.optimizer.rule.selection.Random"; }
 };
 
@@ -360,6 +420,34 @@ struct UniformCrossover : RuleCrossover {
     std::string class_name() const override { return "suprb.optimizer.rule.crossover.UniformCrossover"; }
 };
 
+// ================================================================ budget counters
+/// Cost of a rule discovery call (C++ extension, see SupRB::history()).
+///  candidates: rules whose match set was computed, incl. rules that match
+///              nothing and rejected ones — the search budget;
+///  fits:       local models actually computed (Rule::fit with a new match set;
+///              no match, a reused model of an identical match set and
+///              Rule::match do not count) — the computational cost.
+struct RdCounters {
+    size_t candidates = 0;
+    size_t fits = 0;
+
+    /// Count `rule` as one candidate after Rule::fit or Rule::match.
+    void add_candidate(const Rule& rule) {
+        ++candidates;
+        add_fit(rule);
+    }
+    /// Count only the local model of the last Rule::fit (a rule that was already
+    /// counted as candidate and is fitted later).
+    void add_fit(const Rule& rule) {
+        if (rule.last_fit_new_model()) ++fits;
+    }
+    RdCounters& operator+=(const RdCounters& o) {
+        candidates += o.candidates;
+        fits += o.fits;
+        return *this;
+    }
+};
+
 // ================================================================ base optimizer
 struct RuleDiscovery : Component {
     RuleDiscovery(size_t n_iter, std::shared_ptr<RuleOriginGeneration> origin_generation,
@@ -380,13 +468,19 @@ struct RuleDiscovery : Component {
     virtual RuleMutation* rule_mutation() const { return nullptr; }
     virtual void reset() {}
 
+    /// Cost of the last optimize() call (reset by every call).
+    RdCounters counters;
+    /// Warnings of the last optimize() call (reset by every call); SupRB moves
+    /// them into its messages (once per distinct text).
+    std::vector<std::string> warnings;
+
     void write_common_params(Config& cfg, const std::string& prefix) const;
 
     std::vector<RulePtr> filter_invalid_rules(const Matrix& X, const Vector& y,
                                               const std::vector<RulePtr>& rules) const;
-    /// init -> constraint -> fit for each origin.
+    /// init -> constraint -> fit for each origin; every rule is counted in `counters` (if set).
     std::vector<RulePtr> initial_rules(const std::vector<Vector>& origins, const Matrix& X, const Vector& y,
-                                       Rng& rng) const;
+                                       Rng& rng, RdCounters* counters = nullptr) const;
 
     size_t n_iter;
     std::shared_ptr<RuleOriginGeneration> origin_generation;

@@ -188,11 +188,13 @@ _MAX_CATEGORIES = 2**16
 # Columns of SupRB.history_ (in this order); the rest are float64.
 _HISTORY_KEYS = (
     "iteration", "error", "fitness", "complexity", "training_score", "coverage", "mean_experience",
-    "mean_volume", "pool_size", "rules_requested", "rules_accepted", "rd_seconds", "sc_seconds",
+    "mean_volume", "pool_size", "rules_requested", "rules_accepted", "rd_candidates", "rd_fits", "rd_seconds",
+    "sc_seconds",
     "early_stopping_counter", "hypervolume", "pareto_front_size",
 )
 _HISTORY_INT_KEYS = frozenset(
-    {"iteration", "complexity", "pool_size", "rules_requested", "rules_accepted", "early_stopping_counter",
+    {"iteration", "complexity", "pool_size", "rules_requested", "rules_accepted", "rd_candidates", "rd_fits",
+     "early_stopping_counter",
      "pareto_front_size"}
 )
 
@@ -210,7 +212,7 @@ class _BaseSupRB(BaseEstimator):
 
     Parameters
     ----------
-    rule_discovery : ES1xLambda or NoveltySearch, default=None (ES1xLambda())
+    rule_discovery : ES1xLambda, NoveltySearch or RandomSearch, default=None (ES1xLambda())
     solution_composition : GeneticAlgorithm or StrengthParetoEvolutionaryAlgorithm2,
         default=None (GeneticAlgorithm())
     matching_type : OrderedBound or MixedBound, default=None
@@ -308,14 +310,25 @@ class _BaseSupRB(BaseEstimator):
         Per-iteration diagnostics (``pandas.DataFrame(history_)`` works):
         ``iteration, error, fitness, complexity, training_score, coverage,
         mean_experience, mean_volume, pool_size, rules_requested, rules_accepted,
-        rd_seconds, sc_seconds, early_stopping_counter, hypervolume,
+        rd_candidates, rd_fits, rd_seconds, sc_seconds, early_stopping_counter, hypervolume,
         pareto_front_size`` and, for multi-objective SC, ``objectives``
         (n_iterations, n_objectives). ``coverage`` is the share of training
         samples matched by at least one rule of the elitist (unmatched samples
-        are predicted by the default rule). Kept by pickling, empty for JSON-loaded models.
+        are predicted by the default rule). Cost of the iteration's rule
+        discovery (C++ extension): ``rd_candidates`` counts every candidate
+        rule whose match set was computed (incl. rules that match nothing and
+        rejected ones), i.e. its search budget; ``rd_fits`` counts the local
+        models actually computed (a reused model of an identical match set and
+        only-matched novelty search children do not count), i.e. its
+        computational cost. Kept by pickling, empty for JSON-loaded models.
     stop_reason_ : str
         ``"completed"``, ``"early_stopping"``, ``"callback"`` or ``"error"``.
     initial_rules_accepted_ : int
+    initial_rules_candidates_, initial_rules_fits_ : int
+        Cost of the initial rules (``n_initial_rules``), as in ``history_``.
+    total_rd_candidates_, total_rd_fits_ : int
+        Cost of the whole fit: initial rules plus all ``history_`` entries
+        (0 for JSON-loaded models; not part of the JSON format).
     categorical_features_ : ndarray of int
         Indices of the categorical columns (empty for purely numeric data).
     categorical_cardinalities_ : ndarray of int
@@ -593,6 +606,10 @@ class _BaseSupRB(BaseEstimator):
         self.history_ = self._history_arrays(model.history())
         self.stop_reason_ = "error" if self.is_error_ else model.stop_reason
         self.initial_rules_accepted_ = model.initial_rules_accepted
+        self.initial_rules_candidates_ = model.initial_rules_candidates
+        self.initial_rules_fits_ = model.initial_rules_fits
+        self.total_rd_candidates_ = model.total_rd_candidates
+        self.total_rd_fits_ = model.total_rd_fits
         self._report(model.messages())
         if cleanup and not self.is_error_:
             model.cleanup()
