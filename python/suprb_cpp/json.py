@@ -82,6 +82,10 @@ def loads(text: str) -> SupRB:
     est.history_ = SupRB._history_arrays([])  # not part of the JSON format
     est.stop_reason_ = ""
     est.initial_rules_accepted_ = 0
+    est.initial_rules_candidates_ = 0  # the counters are not part of the JSON format
+    est.initial_rules_fits_ = 0
+    est.total_rd_candidates_ = 0
+    est.total_rd_fits_ = 0
     return est
 
 

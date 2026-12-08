@@ -98,6 +98,16 @@ public:
         if (n < 0) fail(k, "must be >= 0, got " + std::to_string(n));
         return static_cast<size_t>(n);
     }
+    /// A count (int >= 0) or None (-> std::nullopt).
+    std::optional<size_t> count_or_none(const char* k, std::optional<size_t> def) {
+        auto v = take(k);
+        if (!v) return def;
+        if (v->is_none()) return std::nullopt;
+        if (!is_int(*v)) fail(k, "expected an int >= 0 or None, got " + py_type(*v));
+        const long long n = py::cast<long long>(*v);
+        if (n < 0) fail(k, "must be >= 0, got " + std::to_string(n));
+        return static_cast<size_t>(n);
+    }
     bool boolean(const char* k, bool def) {
         auto v = take(k);
         if (!v) return def;
@@ -278,11 +288,30 @@ const std::map<std::string, Factory>& registry() {
             auto selection = s.comp<rd::RuleSelection>("selection", d.selection, "a rule selection");
             auto acceptance = s.comp<rd::RuleAcceptance>("acceptance", d.acceptance, "a rule acceptance");
             auto constraint = s.comp<rd::RuleConstraint>("constraint", d.constraint, "a rule constraint");
+            const bool archive_best = s.boolean("archive_best", d.archive_best);  // C++ extension
             s.ignore("random_state");
             s.ignore("n_jobs");
             if (lmbda == 0) s.fail("lmbda", "must be > 0");
+            if (archive_best && op != ",") s.fail("archive_best", "requires operator ','");
             return std::make_shared<rd::ES1xLambda>(n_iter, lmbda, op[0], delay, origin, init, mutation, selection,
-                                                    acceptance, constraint);
+                                                    acceptance, constraint, archive_best);
+        };
+        // ---------------------------------------------------------------- rule discovery: RS (C++ extension)
+        r["suprb_cpp.optimizer.rule.rs.RandomSearch"] = [](Spec& s) -> std::shared_ptr<Component> {
+            rd::RandomSearch d;
+            const size_t n_candidates = s.count("n_candidates", d.n_candidates);
+            const std::string final_selection = s.string("final_selection", d.final_selection);
+            if (final_selection != "fitness" && final_selection != "novelty")
+                s.fail("final_selection", "must be 'fitness' or 'novelty'");
+            auto origin = s.comp<rd::RuleOriginGeneration>("origin_generation", d.origin_generation, "an origin generation");
+            auto init = s.comp<rd::RuleInit>("init", d.init, "a rule initialization");
+            auto acceptance = s.comp<rd::RuleAcceptance>("acceptance", d.acceptance, "a rule acceptance");
+            auto constraint = s.comp<rd::RuleConstraint>("constraint", d.constraint, "a rule constraint");
+            s.ignore("random_state");
+            s.ignore("n_jobs");
+            if (n_candidates == 0) s.fail("n_candidates", "must be > 0");
+            return std::make_shared<rd::RandomSearch>(n_candidates, final_selection, origin, init, acceptance,
+                                                      constraint);
         };
         // ---------------------------------------------------------------- rule discovery: NS
         r[R + "ns.ns.NoveltySearch"] = [](Spec& s) -> std::shared_ptr<Component> {
@@ -300,11 +329,15 @@ const std::map<std::string, Factory>& registry() {
             auto constraint = s.comp<rd::RuleConstraint>("constraint", d.constraint, "a rule constraint");
             auto novelty = s.comp<rd::NoveltyCalculation>("novelty_calculation", d.novelty_calculation,
                                                           "a novelty calculation");
+            const auto budget = s.count_or_none("budget_per_rule", d.budget_per_rule);  // C++ extension
             s.ignore("random_state");
             s.ignore("n_jobs");
             if (mu == 0) s.fail("mu", "must be > 0");
+            if (budget && *budget == 0) s.fail("budget_per_rule", "must be > 0 or None");
+            if (budget && lmbda < 2) s.fail("budget_per_rule", "needs lmbda >= 2");
             return std::make_shared<rd::NoveltySearch>(n_iter, mu, lmbda, roh, n_elitists, use_pop, origin, init,
-                                                       crossover, mutation, selection, acceptance, constraint, novelty);
+                                                       crossover, mutation, selection, acceptance, constraint, novelty,
+                                                       budget);
         };
         // ---------------------------------------------------------------- origin generation
         r[R + "origin.UniformInputOrigin"] = no_params<rd::UniformInputOrigin>();
@@ -324,6 +357,12 @@ const std::map<std::string, Factory>& registry() {
         };
         r["suprb.rule.initialization.HalfnormInit"] = [](Spec& s) -> std::shared_ptr<Component> {
             return rule_init(s, std::make_shared<rd::HalfnormInit>(s.real("sigma", rd::HalfnormInit().sigma)));
+        };
+        r["suprb_cpp.rule.initialization.TargetVolumeInit"] = [](Spec& s) -> std::shared_ptr<Component> {
+            return rule_init(s, std::make_shared<rd::TargetVolumeInit>());
+        };
+        r["suprb_cpp.rule.initialization.UniformOffsetInit"] = [](Spec& s) -> std::shared_ptr<Component> {
+            return rule_init(s, std::make_shared<rd::UniformOffsetInit>());
         };
         // ---------------------------------------------------------------- rule fitness
         r["suprb.rule.fitness.PseudoAccuracy"] = no_params<PseudoAccuracy>();
@@ -636,6 +675,8 @@ py::dict record_to_dict(const IterationRecord& r) {
     d["pool_size"] = r.pool_size;
     d["rules_requested"] = r.rules_requested;
     d["rules_accepted"] = r.rules_accepted;
+    d["rd_candidates"] = r.rd_candidates;
+    d["rd_fits"] = r.rd_fits;
     d["rd_seconds"] = r.rd_seconds;
     d["sc_seconds"] = r.sc_seconds;
     d["early_stopping_counter"] = r.early_stopping_counter;
@@ -890,6 +931,10 @@ public:
     }
     std::string stop_reason() const { return loaded_ ? std::string() : est_->stop_reason(); }
     size_t initial_rules_accepted() const { return loaded_ ? 0 : est_->initial_rules_accepted(); }
+    size_t initial_rules_candidates() const { return loaded_ ? 0 : est_->initial_rules_candidates(); }
+    size_t initial_rules_fits() const { return loaded_ ? 0 : est_->initial_rules_fits(); }
+    size_t total_rd_candidates() const { return loaded_ ? 0 : est_->total_rd_candidates(); }
+    size_t total_rd_fits() const { return loaded_ ? 0 : est_->total_rd_fits(); }
     size_t n_features_in() const { return loaded_ ? loaded_->input_space.dims() : est_->n_features_in(); }
     /// (type, n_classes) of the fitted or loaded model.
     py::tuple task() const {
@@ -937,6 +982,10 @@ PYBIND11_MODULE(_core, m) {
         .def("messages", &Model::messages)
         .def_property_readonly("stop_reason", &Model::stop_reason)
         .def_property_readonly("initial_rules_accepted", &Model::initial_rules_accepted)
+        .def_property_readonly("initial_rules_candidates", &Model::initial_rules_candidates)
+        .def_property_readonly("initial_rules_fits", &Model::initial_rules_fits)
+        .def_property_readonly("total_rd_candidates", &Model::total_rd_candidates)
+        .def_property_readonly("total_rd_fits", &Model::total_rd_fits)
         .def("predict", &Model::predict, py::arg("X"), py::arg("report") = false, py::arg("proba") = false)
         .def("task", &Model::task)
         .def("to_json", &Model::to_json, py::arg("indent") = -1)

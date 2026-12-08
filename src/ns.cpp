@@ -171,14 +171,30 @@ NoveltySearch::NoveltySearch(size_t n_iter, size_t mu, size_t lmbda, size_t roh,
                              std::shared_ptr<RuleInit> init, std::shared_ptr<RuleCrossover> crossover,
                              std::shared_ptr<RuleMutation> mutation, std::shared_ptr<RuleSelection> selection,
                              std::shared_ptr<RuleAcceptance> acceptance, std::shared_ptr<RuleConstraint> constraint,
-                             std::shared_ptr<NoveltyCalculation> novelty_calculation)
+                             std::shared_ptr<NoveltyCalculation> novelty_calculation,
+                             std::optional<size_t> budget_per_rule)
     : RuleDiscovery(n_iter, std::move(origin_generation), std::move(init), std::move(acceptance),
                     std::move(constraint)),
       mu(mu), lmbda(lmbda), roh(roh), n_elitists(n_elitists), use_population_for_archive(use_population_for_archive),
       crossover(std::move(crossover)), mutation(std::move(mutation)), selection(std::move(selection)),
-      novelty_calculation(std::move(novelty_calculation)) {
+      novelty_calculation(std::move(novelty_calculation)), budget_per_rule(budget_per_rule) {
     if (this->novelty_calculation && this->novelty_calculation->k_neighbor + 2 >= lmbda)
         throw std::invalid_argument("NoveltySearch: k_neighbor + 2 must be < lmbda");
+    if (budget_per_rule && *budget_per_rule == 0)
+        throw std::invalid_argument("NoveltySearch: budget_per_rule must be > 0");
+}
+
+bool NoveltySearch::requires_fitness() const {
+    return selection->requires_fitness() || novelty_calculation->requires_fitness();
+}
+
+size_t NoveltySearch::generations(size_t n_rules) const {
+    if (!budget_per_rule) return n_iter;
+    const size_t lam = lambda_eff();
+    if (lam == 0) throw std::invalid_argument("NoveltySearch: budget_per_rule needs lmbda >= 2");
+    const size_t budget = n_rules * *budget_per_rule;
+    if (budget <= mu) return 1;
+    return std::max<size_t>(1, (budget - mu + lam - 1) / lam);  // ceil((budget - mu) / lambda_eff)
 }
 
 std::vector<RulePtr> NoveltySearch::rule_selection(const std::vector<RulePtr>& rules, size_t n, size_t n_archive,
@@ -196,15 +212,38 @@ std::vector<RulePtr> NoveltySearch::rule_selection(const std::vector<RulePtr>& r
 std::vector<RulePtr> NoveltySearch::optimize(const Matrix& X, const Vector& y, size_t n_rules) {
     if (!pool) throw std::logic_error("NoveltySearch: pool not set");
     Rng rng(seed);
+    counters = {};
+    warnings.clear();
+
+    const size_t n_generations = generations(n_rules);
+    if (budget_per_rule) {
+        const size_t budget = n_rules * *budget_per_rule;
+        if (lmbda % 2 != 0)
+            warnings.push_back("NoveltySearch: lmbda = " + std::to_string(lmbda) +
+                               " is odd; children are created in pairs, so every generation produces " +
+                               std::to_string(lambda_eff()) + " candidates (budget_per_rule uses lambda_eff = " +
+                               std::to_string(lambda_eff()) + ").");
+        const size_t planned = mu + n_generations * lambda_eff();
+        if (planned >= budget + lambda_eff())
+            warnings.push_back("NoveltySearch: budget_per_rule = " + std::to_string(*budget_per_rule) +
+                               " for " + std::to_string(n_rules) + " rules is " + std::to_string(budget) +
+                               " candidates, but mu + one generation already needs " + std::to_string(planned) +
+                               " (mu = " + std::to_string(mu) + ", lambda_eff = " + std::to_string(lambda_eff()) +
+                               "); the call uses " + std::to_string(planned) + ".");
+    }
+    // Only match the children if nothing reads their fitness (see ns.hpp).
+    const bool fit_children = !only_matches();
 
     // The archive starts with the current pool; rules are shared read-only.
     std::vector<RulePtr> archive(pool->begin(), pool->end());
 
     const auto origins = (*origin_generation)(mu, X, y, *pool, elitist, rng);
-    std::vector<RulePtr> population = initial_rules(origins, X, y, rng);
+    // The start population is always fitted: children with an unchanged match set
+    // reuse its models, exactly as when every child is fitted.
+    std::vector<RulePtr> population = initial_rules(origins, X, y, rng, &counters);
 
     std::vector<RulePtr> best_children;
-    for (size_t it = 0; it < n_iter; ++it) {
+    for (size_t it = 0; it < n_generations; ++it) {
         std::vector<RulePtr> parents = (*selection)(population, rng, lmbda);
         rng.shuffle(parents);
         if (parents.empty()) continue;
@@ -222,8 +261,10 @@ std::vector<RulePtr> NoveltySearch::optimize(const Matrix& X, const Vector& y, s
         for (const auto& c : children) {
             RulePtr m = (*mutation)(*c, rng);
             (*constraint)(*m);
-            m->fit(X, y);
-            if (m->is_fitted && m->experience > 0) valid.push_back(std::move(m));
+            if (fit_children) m->fit(X, y);
+            else m->match(X);
+            counters.add_candidate(*m);  // after match() last_fit_new_model() is false
+            if (!m->match_idx.empty()) valid.push_back(std::move(m));
         }
 
         if (!valid.empty()) {
@@ -236,12 +277,19 @@ std::vector<RulePtr> NoveltySearch::optimize(const Matrix& X, const Vector& y, s
         }
     }
 
-    constexpr double eps = 0.0;  // tolerance for similarity; 0 = suppress exact match duplicates.
     if (n_rules == 0) return {};
 
     // archive starts with the pool; only its appended suffix contains candidates.
     Pool offered(archive.begin() + pool->size(), archive.end());
     if (offered.empty()) offered = best_children;
+
+    // Only-matched candidates get their local model now (each rule once; a rule
+    // whose model is still valid was fitted already or kept its parent's model).
+    for (const auto& r : offered) {
+        if (!r || r->match_idx.empty() || r->model_valid()) continue;
+        r->fit(X, y);
+        counters.add_fit(*r);
+    }
 
     std::unordered_set<const Rule*> seen;
     Pool eligible;
@@ -258,39 +306,24 @@ std::vector<RulePtr> NoveltySearch::optimize(const Matrix& X, const Vector& y, s
         eligible.push_back(r);
     }
 
-    // std::max_element returns the first maximum: fitness, then archive order
-    std::stable_sort(eligible.begin(), eligible.end(),
-        [](const RulePtr& a, const RulePtr& b) {
-            return a->fitness > b->fitness;
-        });
-
-    std::vector<double> nearest(
-        eligible.size(), std::numeric_limits<double>::infinity());
-
-    for (size_t i = 0; i < eligible.size(); ++i) {
-        for (const auto& p : *pool) {
-            nearest[i] = std::min(nearest[i], eligible[i]->hamming(*p));
-        }
+    // Most novel w.r.t. the pool and the already chosen rules (ties: fitness, then archive order).
+    std::vector<const std::vector<uint64_t>*> bits;
+    std::vector<double> fitness;
+    bits.reserve(eligible.size());
+    fitness.reserve(eligible.size());
+    for (const auto& r : eligible) {
+        bits.push_back(&r->match_bits);
+        fitness.push_back(r->fitness);
     }
-
     Pool chosen;
-    const size_t limit = std::min(n_rules, eligible.size());
-    for (size_t slot = 0; slot < limit; ++slot) {
-        const auto it = std::max_element(nearest.begin(), nearest.end());
-        if (*it <= eps) break;
-
-        const size_t j = static_cast<size_t>(it - nearest.begin());
-
-        chosen.push_back(eligible[j]);
-        for (size_t i = 0; i < eligible.size(); ++i) {
-            nearest[i] = std::min(nearest[i], eligible[i]->hamming(*eligible[j]));
-        }
-    }
+    for (size_t i : select_novel(bits, fitness, *pool, X.rows, n_rules, n_jobs)) chosen.push_back(eligible[i]);
     return chosen;
 }
 
 void NoveltySearch::write_params(Config& cfg, const std::string& prefix) const {
     write_common_params(cfg, prefix);
+    // C++ extension; only written when set, so the default config stays that of the reference.
+    if (budget_per_rule) cfg.add(prefix + "budget_per_rule", *budget_per_rule);
     write_component(cfg, prefix + "crossover", crossover.get());
     cfg.add(prefix + "lmbda", lmbda);
     cfg.add(prefix + "mu", mu);

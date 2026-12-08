@@ -1,8 +1,10 @@
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <numeric>
 #include <stdexcept>
 
+#include "parallel.hpp"
 #include "suprb/rule_discovery.hpp"
 
 namespace suprb::rd {
@@ -108,6 +110,14 @@ Vector SquaredError::weights(const std::vector<const Rule*>&, const Matrix& X, c
 }
 
 // ================================================================ rule initialisation
+RulePtr RuleInit::make_rule(Bounds b, std::vector<CategoryMask> categories) const {
+    auto rule = std::make_shared<Rule>(std::move(b), bounds, Ridge(model.alpha, model.fit_intercept), fitness);
+    rule->n_classes = n_classes;
+    rule->schema = schema;
+    rule->categories = std::move(categories);
+    return rule;
+}
+
 RulePtr RuleInit::operator()(Rng& rng, const Vector* mean) const {
     if (!bounds) throw std::logic_error("RuleInit: bounds are not set");
     Vector m;
@@ -117,11 +127,11 @@ RulePtr RuleInit::operator()(Rng& rng, const Vector* mean) const {
         m.resize(bounds->dims());
         for (size_t j = 0; j < m.size(); ++j) m[j] = rng.uniform(bounds->lower[j], bounds->upper[j]);
     }
-    Bounds b(m.size());
-    sample_bounds(b, m, rng);
-    auto rule = std::make_shared<Rule>(std::move(b), bounds, Ridge(model.alpha, model.fit_intercept), fitness);
-    rule->n_classes = n_classes;
+    // init_categories draws no random numbers, so the stream is the same as
+    // sampling the bounds first (the order of the reference).
+    auto rule = make_rule(Bounds(m.size()));
     if (schema) rule->init_categories(schema, m.data());
+    sample_rule(*rule, m, rng);
     return rule;
 }
 
@@ -170,6 +180,170 @@ void HalfnormInit::sample_bounds(Bounds& b, const Vector& mean, Rng& rng) const 
 void HalfnormInit::write_params(Config& cfg, const std::string& prefix) const {
     RuleInit::write_params(cfg, prefix);
     cfg.add(prefix + "sigma", sigma);
+}
+
+// ---------------------------------------------------------------- uninformed samplers (random search)
+namespace {
+
+/// Interval of the given width containing `o`: [o - u * width, o + (1 - u) * width]
+/// (u ~ U(0, 1) places it uniformly among all positions containing `o`),
+/// and shifted back into [lo, hi] if it reaches beyond (width and origin kept;
+/// an origin outside [lo, hi] is treated as lying on the nearest border).
+void place_interval(double& lower, double& upper, double o, double width, double lo, double hi, double u) {
+    o = std::clamp(o, lo, hi);
+    width = std::clamp(width, 0.0, hi - lo);
+    lower = o - u * width;
+    upper = lower + width;
+    if (lower < lo) {
+        lower = lo;
+        upper = lo + width;
+    } else if (upper > hi) {
+        upper = hi;
+        lower = hi - width;
+    }
+    // Rounding must never exclude the origin.
+    lower = std::min(lower, o);
+    upper = std::max(upper, o);
+}
+
+/// Admit the origin's category plus m - 1 uniformly drawn others, m = stochastic
+/// rounding of share * k (at least 1, at most k).
+void sample_categories(CategoryMask& mask, uint32_t origin, double share, Rng& rng) {
+    const uint32_t k = mask.k;
+    const double x = std::clamp(share, 0.0, 1.0) * static_cast<double>(k);
+    const double fl = std::floor(x);
+    const bool up = rng.random() < x - fl;  // always drawn: the stream does not depend on x
+    const auto m = static_cast<uint32_t>(std::clamp(fl + (up ? 1.0 : 0.0), 1.0, static_cast<double>(k)));
+    mask = CategoryMask(k);
+    mask.set(origin);
+    if (m > 1)
+        for (size_t c : rng.choice_without_replacement(k - 1, m - 1))
+            mask.set(static_cast<uint32_t>(c) + (c >= origin ? 1u : 0u));
+}
+
+/// TargetVolumeInit; `schema` null: all features numeric.
+void sample_target_volume(Bounds& b, std::vector<CategoryMask>* categories, const FeatureSchema* schema,
+                          const Bounds& space, const Vector& mean, Rng& rng) {
+    const size_t d = mean.size();
+    const double log_c = pmath::log(1.0 - rng.random());  // c ~ U(0, 1]
+    // Dirichlet(1, ..., 1) = normalised Exp(1) variables.
+    Vector e(d);
+    double sum = 0.0;
+    for (size_t j = 0; j < d; ++j) sum += (e[j] = -pmath::log(1.0 - rng.random()));
+    for (size_t j = 0; j < d; ++j) {
+        const double p = sum > 0.0 ? e[j] / sum : 1.0 / static_cast<double>(d);
+        const double share = pmath::exp(p * log_c);  // c^p_j
+        if (schema && schema->is_categorical(j)) {
+            const auto q = static_cast<size_t>(schema->position[j]);
+            sample_categories((*categories)[q], schema->origin_code(q, mean[j]), share, rng);
+        } else {
+            const double lo = space.lower[j], hi = space.upper[j];
+            place_interval(b.lower[j], b.upper[j], mean[j], share * (hi - lo), lo, hi, rng.random());
+        }
+    }
+}
+
+/// UniformOffsetInit; `schema` null: all features numeric.
+void sample_uniform_offset(Bounds& b, std::vector<CategoryMask>* categories, const FeatureSchema* schema,
+                           const Bounds& space, const Vector& mean, Rng& rng) {
+    for (size_t j = 0; j < mean.size(); ++j) {
+        const double u1 = rng.random(), u2 = rng.random();
+        if (schema && schema->is_categorical(j)) {
+            const auto q = static_cast<size_t>(schema->position[j]);
+            sample_categories((*categories)[q], schema->origin_code(q, mean[j]), 0.5 * (u1 + u2), rng);
+        } else {
+            const double lo = space.lower[j], hi = space.upper[j];
+            // [o - u1 R/2, o + u2 R/2]: width (u1 + u2) R/2 with the share
+            // u1 / (u1 + u2) of it below the origin.
+            const double width = 0.5 * (u1 + u2) * (hi - lo);
+            const double u = (u1 + u2) > 0.0 ? u1 / (u1 + u2) : 0.0;
+            place_interval(b.lower[j], b.upper[j], mean[j], width, lo, hi, u);
+        }
+    }
+}
+
+void check_space(const std::shared_ptr<const Bounds>& space, const Vector& mean, const char* who) {
+    if (!space) throw std::logic_error(std::string(who) + ": bounds are not set");
+    if (space->dims() != mean.size()) throw std::invalid_argument(std::string(who) + ": origin dimension mismatch");
+}
+
+}  // namespace
+
+void TargetVolumeInit::sample_rule(Rule& rule, const Vector& mean, Rng& rng) const {
+    check_space(bounds, mean, "TargetVolumeInit");
+    sample_target_volume(rule.bounds, &rule.categories, rule.schema.get(), *bounds, mean, rng);
+}
+
+void TargetVolumeInit::sample_bounds(Bounds& b, const Vector& mean, Rng& rng) const {
+    check_space(bounds, mean, "TargetVolumeInit");
+    sample_target_volume(b, nullptr, nullptr, *bounds, mean, rng);
+}
+
+void UniformOffsetInit::sample_rule(Rule& rule, const Vector& mean, Rng& rng) const {
+    check_space(bounds, mean, "UniformOffsetInit");
+    sample_uniform_offset(rule.bounds, &rule.categories, rule.schema.get(), *bounds, mean, rng);
+}
+
+void UniformOffsetInit::sample_bounds(Bounds& b, const Vector& mean, Rng& rng) const {
+    check_space(bounds, mean, "UniformOffsetInit");
+    sample_uniform_offset(b, nullptr, nullptr, *bounds, mean, rng);
+}
+
+// ================================================================ novelty-based final selection
+std::vector<size_t> select_novel(const std::vector<const std::vector<uint64_t>*>& bits,
+                                 const std::vector<double>& fitness, const Pool& pool, size_t n_samples,
+                                 size_t n_select, int n_jobs) {
+    if (bits.size() != fitness.size()) throw std::invalid_argument("select_novel: bits and fitness differ in length");
+    if (bits.empty() || n_select == 0) return {};
+    if (n_samples == 0) throw std::invalid_argument("select_novel: no training samples");
+    const size_t words = (n_samples + 63) / 64;
+    for (const auto* b : bits)
+        if (!b || b->size() != words) throw std::logic_error("select_novel: match sets of different data");
+    for (const auto& p : pool)
+        if (p->n_samples != n_samples || p->match_bits.size() != words)
+            throw std::logic_error("select_novel: pool rule was fitted on different data");
+
+    // Fitness order (stable): std::max_element below returns the first maximum.
+    std::vector<size_t> order(bits.size());
+    std::iota(order.begin(), order.end(), size_t{0});
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return fitness[a] > fitness[b]; });
+
+    // Same arithmetic as Rule::hamming.
+    auto distance = [&](const std::vector<uint64_t>& a, const std::vector<uint64_t>& b) {
+        size_t diff = 0;
+        for (size_t w = 0; w < words; ++w) diff += popcount64(a[w] ^ b[w]);
+        return static_cast<double>(diff) / static_cast<double>(n_samples);
+    };
+
+    // Blocks of candidates per task; every entry is written by exactly one task,
+    // so the result does not depend on the number of threads.
+    const size_t n = order.size();
+    constexpr size_t block = 512;
+    const size_t n_blocks = (n + block - 1) / block;
+    auto for_blocks = [&](size_t work_per_item, auto&& f) {
+        const int jobs = n * work_per_item >= (size_t{1} << 18) ? n_jobs : 1;
+        detail::parallel_for(n_blocks, jobs, [&](size_t blk) {
+            const size_t end = std::min(n, (blk + 1) * block);
+            for (size_t i = blk * block; i < end; ++i) f(i);
+        });
+    };
+
+    std::vector<double> nearest(n, std::numeric_limits<double>::infinity());
+    for_blocks(pool.size() * words, [&](size_t i) {
+        for (const auto& p : pool) nearest[i] = std::min(nearest[i], distance(*bits[order[i]], p->match_bits));
+    });
+
+    std::vector<size_t> chosen;
+    const size_t limit = std::min(n_select, n);
+    for (size_t slot = 0; slot < limit; ++slot) {
+        const auto it = std::max_element(nearest.begin(), nearest.end());
+        if (*it <= 0.0) break;
+        const size_t j = static_cast<size_t>(it - nearest.begin());
+        chosen.push_back(order[j]);
+        const std::vector<uint64_t>& picked = *bits[order[j]];
+        for_blocks(words, [&](size_t i) { nearest[i] = std::min(nearest[i], distance(*bits[order[i]], picked)); });
+    }
+    return chosen;
 }
 
 // ================================================================ mutation
@@ -397,13 +571,14 @@ std::vector<RulePtr> RuleDiscovery::filter_invalid_rules(const Matrix& X, const 
 }
 
 std::vector<RulePtr> RuleDiscovery::initial_rules(const std::vector<Vector>& origins, const Matrix& X,
-                                                  const Vector& y, Rng& rng) const {
+                                                  const Vector& y, Rng& rng, RdCounters* counters) const {
     std::vector<RulePtr> out;
     out.reserve(origins.size());
     for (const auto& o : origins) {
         RulePtr r = (*init)(rng, &o);
         (*constraint)(*r);
         r->fit(X, y);
+        if (counters) counters->add_candidate(*r);
         out.push_back(std::move(r));
     }
     return out;
