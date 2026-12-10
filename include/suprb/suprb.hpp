@@ -148,6 +148,10 @@ public:
     /// "completed", "early_stopping", "callback" or "error" (empty before fit).
     const std::string& stop_reason() const { return stop_reason_; }
 
+    /// Configured rule capacity (at least 1 for normalization). Rejects overflow
+    /// and scalar fitness references that do not cover the configured search.
+    size_t checked_rule_capacity() const;
+
     /// Flat sklearn-style parameter map (used by json::dump).
     Config get_config() const;
 

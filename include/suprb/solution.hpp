@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -88,22 +89,26 @@ struct PseudoBIC : SolutionFitness {
 inline double c_norm(double complexity, double N) { return 1.0 - complexity / N; }
 
 struct ComplexitySolutionFitness : SolutionFitness {
-    explicit ComplexitySolutionFitness(double alpha) : alpha(alpha) {}
+    explicit ComplexitySolutionFitness(double alpha, std::optional<size_t> reference = std::nullopt);
     double scalar(const Solution& s) const override;
-    void write_params(Config& cfg, const std::string& prefix) const override { cfg.add(prefix + "alpha", alpha); }
+    void write_params(Config& cfg, const std::string& prefix) const override;
     virtual double combine(double x1, double x2) const = 0;
     double alpha;
+    /// Fixed denominator in 1 - complexity / R; unset uses the capacity of this fit.
+    const std::optional<size_t> complexity_reference;
 };
 
 struct ComplexityEmary : ComplexitySolutionFitness {
-    explicit ComplexityEmary(double alpha = 0.85) : ComplexitySolutionFitness(alpha) {}
+    explicit ComplexityEmary(double alpha = 0.85, std::optional<size_t> reference = std::nullopt)
+        : ComplexitySolutionFitness(alpha, reference) {}
     double combine(double x1, double x2) const override { return emary(alpha, x1, x2); }
     std::string class_name() const override { return "suprb.solution.fitness.ComplexityEmary"; }
 };
 
 /// Default single-objective solution fitness of SupRB.
 struct ComplexityWu : ComplexitySolutionFitness {
-    explicit ComplexityWu(double alpha = 0.3) : ComplexitySolutionFitness(alpha) {}
+    explicit ComplexityWu(double alpha = 0.3, std::optional<size_t> reference = std::nullopt)
+        : ComplexitySolutionFitness(alpha, reference) {}
     double combine(double x1, double x2) const override { return wu(alpha, x1, x2); }
     std::string class_name() const override { return "suprb.solution.fitness.ComplexityWu"; }
 };

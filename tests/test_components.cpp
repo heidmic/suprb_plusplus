@@ -112,6 +112,25 @@ bool finite(const Vector& v) {
     return true;
 }
 
+// Changing search capacity must not change the score of the same solution at fixed R.
+template <typename Fitness>
+void test_complexity_reference() {
+    Solution s;
+    s.error = 0.25;
+    s.complexity = 4;
+    Fitness legacy(0.3), shared(0.3, 16);
+    const auto score = [&](double simplicity) { return 100 * legacy.combine(pseudo_accuracy(s.error), simplicity); };
+    legacy.max_genome_length = shared.max_genome_length = 8;
+    CHECK(legacy.scalar(s) == score(0.5));
+    CHECK(shared.scalar(s) == score(0.75));
+    CHECK(legacy.scalar(s) != shared.scalar(s));
+    const double fixed = shared.scalar(s);
+    legacy.max_genome_length = shared.max_genome_length = 16;
+    CHECK(shared.scalar(s) == fixed);
+    CHECK(legacy.scalar(s) == fixed);
+    CHECK_THROWS((Fitness(0.3, 0)), std::invalid_argument);
+}
+
 // ---------------------------------------------------------------- rule discovery operators
 void test_mutations(const Matrix& X, const Vector& y) {
     const auto parent = make_rule(-0.2, 0.3, X, y);
@@ -942,6 +961,8 @@ int main() {
     Vector y;
     make_data(300, 99, X, y);
 
+    test_complexity_reference<ComplexityWu>();
+    test_complexity_reference<ComplexityEmary>();
     test_mutations(X, y);
     test_es_origin();
     test_es_and(X, y);

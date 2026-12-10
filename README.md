@@ -127,6 +127,31 @@ With `model.rethrow_errors = true` the exception is propagated instead.
 Early stopping (`early_stopping_patience`, `early_stopping_delta`) is available at
 model level for single-objective SC and in SPEA2 as a parameter of the optimizer.
 
+### Comparing scalar GA runs at different rule capacities
+
+`ComplexityWu` and `ComplexityEmary` reward simplicity using `1 - k / R`,
+where `k` counts selected non-default rules. By default (`complexity_reference=None`),
+`R = max(1, n_initial_rules + n_iter * n_rules)` separately for each fit. To keep
+one rule's contribution on the same scale across search capacities, specify one
+positive integer for the entire comparison before looking at the results:
+
+```python
+from suprb_cpp import SupRB
+from suprb_cpp.optimizer.solution.ga import GeneticAlgorithm
+
+# Example study: all configurations can generate at most 64 rules.
+model = SupRB(n_initial_rules=0, n_iter=8, n_rules=4, solution_composition=GeneticAlgorithm())
+model.set_params(solution_composition__init__fitness__complexity_reference=64)
+```
+
+C++: pass the reference as the second constructor argument, e.g. `ComplexityWu(0.3, 64)`.
+Each fit checks that its configured capacity fits on this scale. It never clips a
+score, discards a candidate or imposes a deployment rule limit. Use the same fitness
+family and `alpha` when comparing penalties. A larger `R` also makes each extra rule
+cost less in the simplicity term; record it with the experiment. `PseudoBIC` and
+SPEA2's multi-objective fitness are unchanged. Explicit references are written to the
+model config (a SupRB++ extension); the default adds no field to legacy JSON.
+
 ### Default rule
 
 Samples that no rule of a solution matches are predicted by the **default
@@ -475,7 +500,8 @@ on PyPI, so the commit is the reference. Everything in this section applies to
 the **baseline**: regression, numerical features, the zero default rule and the
 default out-of-bounds settings. Models that use an extension (default rule
 `mean`/`linear`, categorical features, classification) are written in an
-extended format that the Python package cannot load.
+extended format that the Python package cannot load. Likewise a scalar fitness with
+an explicit `complexity_reference` requires a reader that understands that parameter.
 
 - **JSON format**: `json::dump` produces output byte-identical to
   `suprb.json.dump()` (same key order, separators, float representation,
