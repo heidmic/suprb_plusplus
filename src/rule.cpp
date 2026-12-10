@@ -16,7 +16,7 @@ double VolumeRuleFitness::operator()(const Rule& rule) const {
     return combine(pseudo_accuracy(rule.error, 2.0), volume_share) * 100.0;
 }
 
-Rule& Rule::fit(const Matrix& X, const Vector& y) {
+void Rule::compute_match(const Matrix& X, std::vector<uint32_t>& idx, std::vector<uint64_t>& bits) {
     if (X.cols != bounds.dims()) throw std::invalid_argument("Rule::fit: dimension mismatch");
     if (schema) {
         if (categories.size() != schema->n_categorical())
@@ -30,64 +30,82 @@ Rule& Rule::fit(const Matrix& X, const Vector& y) {
     }
 
     // Match set, both as index list (for fitting) and as bitset (for the
-    // cache check below and for Rule::hamming in novelty search).
-    std::vector<uint32_t> idx;
+    // cache check and for Rule::hamming in novelty search).
+    idx.clear();
     idx.reserve(X.rows / 4 + 1);
-    std::vector<uint64_t> bits((X.rows + 63) / 64, 0);
+    bits.assign((X.rows + 63) / 64, 0);
     for (size_t i = 0; i < X.rows; ++i) {
         if (!matches(X.row(i))) continue;
         idx.push_back(static_cast<uint32_t>(i));
         bits[i >> 6] |= uint64_t{1} << (i & 63);
     }
+}
 
+void Rule::set_unmatched(std::vector<uint64_t> bits, size_t n_rows) {
+    is_fitted = false;
+    error = std::numeric_limits<double>::infinity();
+    fitness = -std::numeric_limits<double>::infinity();
+    experience = 0.0;
+    pred.clear();
+    proba.clear();
+    match_idx.clear();
+    match_bits = std::move(bits);
+    n_samples = n_rows;
+    model_valid_ = false;
+}
+
+Rule& Rule::match(const Matrix& X) {
+    last_fit_new_model_ = false;  // a copy inherits the flag of its parent
+    std::vector<uint32_t> idx;
+    std::vector<uint64_t> bits;
+    compute_match(X, idx, bits);
     if (idx.empty()) {
-        is_fitted = false;
-        error = std::numeric_limits<double>::infinity();
-        fitness = -std::numeric_limits<double>::infinity();
-        experience = 0.0;
-        pred.clear();
-        proba.clear();
-        match_idx.clear();
-        match_bits = std::move(bits);
-        n_samples = X.rows;
-        model_valid_ = false;
+        set_unmatched(std::move(bits), X.rows);
         return *this;
     }
-
     if (model_valid_ && n_samples == X.rows && match_bits == bits) {
-        // Same match set: model, predictions, error and experience are unchanged.
-        // Fitness is recomputed because the volume may have changed (in Python
-        // a mutated rule is a fresh clone that is always evaluated anew).
+        // Same match set: the model stays valid (fit() would reuse it).
         is_fitted = true;
         fitness = (*fitness_fn)(*this);
         return *this;
     }
-
     match_idx = std::move(idx);
     match_bits = std::move(bits);
     n_samples = X.rows;
-
     experience = static_cast<double>(match_idx.size());
+    // The model (inherited from a parent or of an older genotype) does not belong
+    // to this match set any more.
+    model_valid_ = false;
+    is_fitted = false;
+    error = std::numeric_limits<double>::infinity();
+    fitness = -std::numeric_limits<double>::infinity();
+    pred.clear();
+    proba.clear();
+    return *this;
+}
+
+Rule& Rule::fit(const Matrix& X, const Vector& y) {
+    match(X);  // resets last_fit_new_model_
+    if (match_idx.empty()) return *this;  // no match: unfitted
+    if (model_valid_) return *this;       // same match set as the last model: reused, fitness recomputed
+
     if (n_classes) {
         fit_class_frequencies(y);
-        is_fitted = true;
-        model_valid_ = true;
-        fitness = (*fitness_fn)(*this);
-        return *this;
+    } else {
+        if (schema) fit_mixed_model(X, y);
+        else model.fit(X, y, match_idx);
+        pred.resize(match_idx.size());
+        double se = 0.0;
+        for (size_t k = 0; k < match_idx.size(); ++k) {
+            pred[k] = predict_row(X.row(match_idx[k]));
+            const double d = y[match_idx[k]] - pred[k];
+            se += d * d;
+        }
+        error = std::max(se / static_cast<double>(match_idx.size()), 1e-4);
     }
-
-    if (schema) fit_mixed_model(X, y);
-    else model.fit(X, y, match_idx);
-    pred.resize(match_idx.size());
-    double se = 0.0;
-    for (size_t k = 0; k < match_idx.size(); ++k) {
-        pred[k] = predict_row(X.row(match_idx[k]));
-        const double d = y[match_idx[k]] - pred[k];
-        se += d * d;
-    }
-    error = std::max(se / static_cast<double>(match_idx.size()), 1e-4);
     is_fitted = true;
     model_valid_ = true;
+    last_fit_new_model_ = true;
     fitness = (*fitness_fn)(*this);
     return *this;
 }

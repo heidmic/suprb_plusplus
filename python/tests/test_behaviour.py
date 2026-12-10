@@ -192,7 +192,7 @@ def test_json_rejects_corrupt_file(data):
 # ---------------------------------------------------------------- history / callback / logging
 HISTORY_KEYS = {
     "iteration", "error", "fitness", "complexity", "training_score", "coverage", "mean_experience",
-    "mean_volume", "pool_size", "rules_requested", "rules_accepted", "rd_seconds", "sc_seconds",
+    "mean_volume", "pool_size", "rules_requested", "rules_accepted", "rd_candidates", "rd_fits", "rd_seconds", "sc_seconds",
     "early_stopping_counter", "hypervolume", "pareto_front_size",
 }
 

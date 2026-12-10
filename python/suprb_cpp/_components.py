@@ -107,6 +107,37 @@ class HalfnormInit(_RuleInit):
         self._store(locals())
 
 
+class TargetVolumeInit(_RuleInit):
+    """Uninformed box around the origin with a drawn share of the input space (C++ extension).
+
+    Target share ``c ~ U(0, 1]`` of the input-space volume, split over the
+    features by Dirichlet(1, ..., 1) weights ``p``: feature ``i`` gets the
+    relative width ``c ** p_i``. Numeric intervals contain the origin and are
+    shifted back into the input space (width kept); a categorical feature with
+    ``k`` categories admits the origin's category plus ``round(c ** p_i * k) - 1``
+    others (stochastic rounding, at least one category).
+    """
+
+    _suprb_name = "suprb_cpp.rule.initialization.TargetVolumeInit"
+
+    def __init__(self, bounds: np.ndarray = None, model=None, fitness=None, matching_type=None):
+        self._store(locals())
+
+
+class UniformOffsetInit(_RuleInit):
+    """``[o - u1 * R/2, o + u2 * R/2]`` per feature, ``u1, u2 ~ U(0, 1)`` (C++ extension).
+
+    Sensitivity variant of ``TargetVolumeInit``; categorical features admit the
+    share ``(u1 + u2) / 2`` of their categories. The covered volume share
+    shrinks exponentially with the number of features.
+    """
+
+    _suprb_name = "suprb_cpp.rule.initialization.UniformOffsetInit"
+
+    def __init__(self, bounds: np.ndarray = None, model=None, fitness=None, matching_type=None):
+        self._store(locals())
+
+
 # ---------------------------------------------------------------- origin generation
 class UniformInputOrigin(Component):
     _suprb_name = "suprb.optimizer.rule.origin.UniformInputOrigin"
@@ -351,6 +382,38 @@ class ES1xLambda(Component):
         constraint=CombinedConstraint(clip=Clip(), min_range=MinRange()),
         random_state: int = None,
         n_jobs: int = 1,
+        archive_best: bool = False,
+    ):
+        """``archive_best`` (C++ extension, ``operator=","`` only): return the fittest
+        rule that passed ``acceptance`` among all rules evaluated in the run
+        instead of the last parent (the final selection of
+        ``RandomSearch(final_selection="fitness")``)."""
+        self._store(locals())
+
+
+class RandomSearch(Component):
+    """Random search baseline for rule discovery (C++ extension).
+
+    ``n_rules`` origins per call, ``n_candidates`` rules sampled around each
+    with ``init`` (``rd_candidates = n_rules * n_candidates``). Only candidates
+    passing ``acceptance`` are eligible. ``final_selection="fitness"``: the
+    fittest eligible candidate per origin (as ``ES1xLambda(operator=",",
+    archive_best=True)``); ``"novelty"``: up to ``n_rules`` candidates of the
+    joint list chosen like the final selection of ``NoveltySearch``.
+    """
+
+    _suprb_name = "suprb_cpp.optimizer.rule.rs.RandomSearch"
+
+    def __init__(
+        self,
+        n_candidates: int = 1000,
+        final_selection: str = "fitness",
+        origin_generation=SquaredError(),
+        init=TargetVolumeInit(fitness=VolumeWu(), model=Ridge(alpha=0.01)),
+        acceptance=Variance(),
+        constraint=CombinedConstraint(clip=Clip(), min_range=MinRange()),
+        random_state: int = None,
+        n_jobs: int = 1,
     ):
         self._store(locals())
 
@@ -360,6 +423,22 @@ class NoveltySearch(Component):
 
     The default ``novelty_calculation`` uses minimal criteria NS (:class:`MinimalCriteria`);
     pass ``NoveltyCalculation(novelty_search_type=NoveltySearchType())`` for plain NS.
+
+    Children are created in pairs, so a generation has ``lambda_eff = 2 * (lmbda // 2)``
+    candidates and a call costs ``rd_candidates = mu + n_iter * lambda_eff``.
+
+    ``budget_per_rule`` (C++ extension, ``None``: use ``n_iter``): candidates per
+    requested rule. Every call then runs
+    ``n_iter = max(1, ceil((n_rules * budget_per_rule - mu) / lambda_eff))``
+    generations for its own ``n_rules`` (also the initial call with
+    ``n_initial_rules``) and ignores ``n_iter``. A warning is issued for an odd
+    ``lmbda`` and if ``mu`` plus one generation already exceeds the budget.
+
+    If neither ``selection`` nor ``novelty_calculation`` reads fitness (e.g. the
+    default ``Random`` selection with plain NS or MCNS) and
+    ``use_population_for_archive`` is off, children are only matched and just the
+    rules offered to the final selection are fitted: the same model, fewer
+    ``rd_fits``.
     """
 
     _suprb_name = "suprb.optimizer.rule.ns.ns.NoveltySearch"
@@ -382,6 +461,7 @@ class NoveltySearch(Component):
         acceptance=Variance(),
         constraint=CombinedConstraint(clip=Clip(), min_range=MinRange()),
         novelty_calculation=NoveltyCalculation(novelty_search_type=MinimalCriteria()),
+        budget_per_rule: int | None = None,
     ):
         self._store(locals())
 

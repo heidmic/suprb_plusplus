@@ -107,6 +107,21 @@ public:
     /// recomputed because it depends on the (possibly changed) volume.
     Rule& fit(const Matrix& X, const Vector& y);
 
+    /// Only match the data: match_idx, match_bits, n_samples and experience, no
+    /// local model. If the match set changed, the old model is invalidated (a
+    /// mutated child is a copy of its parent and would otherwise keep the
+    /// parent's model): is_fitted = false, error = inf, fitness = -inf, and the
+    /// next fit() computes a new model. If it is unchanged and the model is
+    /// valid, the rule stays fitted (only its fitness is recomputed, as fit()
+    /// would). Novelty search uses this when none of its components needs fitness.
+    Rule& match(const Matrix& X);
+
+    /// True if the local model belongs to the current match set (fit() would reuse it).
+    bool model_valid() const { return model_valid_; }
+    /// True if the last fit() computed a new local model (false: no match or the
+    /// model of an identical match set was reused). Basis of the `rd_fits` counter.
+    bool last_fit_new_model() const { return last_fit_new_model_; }
+
     /// Numeric volume times the admitted share |mask| / k of every categorical feature.
     double volume() const {
         if (!schema) return bounds.volume();
@@ -192,7 +207,12 @@ private:
     }
     void fit_mixed_model(const Matrix& X, const Vector& y);
     void fit_class_frequencies(const Vector& y);
+    /// Match set of the current genotype on X (canonicalises categorical bounds).
+    void compute_match(const Matrix& X, std::vector<uint32_t>& idx, std::vector<uint64_t>& bits);
+    /// State of a rule that matches no sample.
+    void set_unmatched(std::vector<uint64_t> bits, size_t n_rows);
     bool model_valid_ = false;
+    bool last_fit_new_model_ = false;
 };
 
 using RulePtr = std::shared_ptr<Rule>;

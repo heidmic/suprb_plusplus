@@ -8,8 +8,9 @@
 namespace suprb::rd {
 
 namespace {
-void validate_es(char op, size_t delay, size_t n_iter, size_t lmbda) {
+void validate_es(char op, size_t delay, size_t n_iter, size_t lmbda, bool archive_best) {
     if (op != ',' && op != '+' && op != '&') throw std::invalid_argument("ES1xLambda: operator must be ',', '+' or '&'");
+    if (archive_best && op != ',') throw std::invalid_argument("ES1xLambda: archive_best requires operator ','");
     if (op == '&' && delay >= n_iter) throw std::invalid_argument("ES1xLambda: delay must be < n_iter for '&'");
     if (lmbda == 0) throw std::invalid_argument("ES1xLambda: lmbda must be > 0");
 }
@@ -18,16 +19,20 @@ void validate_es(char op, size_t delay, size_t n_iter, size_t lmbda) {
 ES1xLambda::ES1xLambda(size_t n_iter, size_t lmbda, char op, size_t delay,
                        std::shared_ptr<RuleOriginGeneration> origin_generation, std::shared_ptr<RuleInit> init,
                        std::shared_ptr<RuleMutation> mutation, std::shared_ptr<RuleSelection> selection,
-                       std::shared_ptr<RuleAcceptance> acceptance, std::shared_ptr<RuleConstraint> constraint)
+                       std::shared_ptr<RuleAcceptance> acceptance, std::shared_ptr<RuleConstraint> constraint,
+                       bool archive_best)
     : RuleDiscovery(n_iter, std::move(origin_generation), std::move(init), std::move(acceptance),
                     std::move(constraint)),
-      lmbda(lmbda), op(op), delay(delay), mutation(std::move(mutation)), selection(std::move(selection)) {
-    validate_es(op, delay, n_iter, lmbda);
+      lmbda(lmbda), op(op), delay(delay), archive_best(archive_best), mutation(std::move(mutation)),
+      selection(std::move(selection)) {
+    validate_es(op, delay, n_iter, lmbda, archive_best);
 }
 
 std::vector<RulePtr> ES1xLambda::optimize(const Matrix& X, const Vector& y, size_t n_rules) {
-    validate_es(op, delay, n_iter, lmbda);
+    validate_es(op, delay, n_iter, lmbda, archive_best);
     if (!pool) throw std::logic_error("ES1xLambda: pool not set");
+    counters = {};
+    warnings.clear();
     Rng rng(seed);
     const std::vector<uint64_t> child_seeds = rng.spawn_seeds(n_rules);
     const auto origins = (*origin_generation)(n_rules, X, y, *pool, elitist, rng);
@@ -41,10 +46,12 @@ std::vector<RulePtr> ES1xLambda::optimize(const Matrix& X, const Vector& y, size
     }
 
     std::vector<RulePtr> results(n_rules);
+    std::vector<RdCounters> run_counters(n_rules);  // one per run: runs are parallel
     detail::parallel_for(n_rules, n_jobs, [&](size_t i) {
         Rng r(child_seeds[i]);
-        results[i] = optimize_single(X, y, initial[i], origins[i], r);
+        results[i] = optimize_single(X, y, initial[i], origins[i], r, &run_counters[i]);
     });
+    for (const auto& c : run_counters) counters += c;
     return filter_invalid_rules(X, y, results);
 }
 
@@ -61,7 +68,7 @@ std::vector<RulePtr> ES1xLambda::optimize(const Matrix& X, const Vector& y, size
 // any valid child keeps its parent; for '&' that parent counts as the generation's
 // child, so the stopping test runs in every generation.
 RulePtr ES1xLambda::optimize_single(const Matrix& X, const Vector& y, RulePtr initial_rule, Vector origin,
-                                    Rng& rng) const {
+                                    Rng& rng, RdCounters* counters) const {
     if (origin.size() != initial_rule->bounds.dims() || origin.size() != X.cols)
         throw std::invalid_argument("ES1xLambda: origin dimension mismatch");
     const auto schema = initial_rule->schema;
@@ -86,9 +93,19 @@ RulePtr ES1xLambda::optimize_single(const Matrix& X, const Vector& y, RulePtr in
             throw std::invalid_argument("ES1xLambda: configured constraint " + constraint->class_name() +
                                         " excludes the selected origin; check the clip bounds");
         rule.fit(X, y);
+        if (counters) counters->add_candidate(rule);
+    };
+
+    // archive_best: fittest accepted rule so far (strictly fitter replaces it).
+    RulePtr best;
+    auto consider = [&](const RulePtr& rule) {
+        if (archive_best && rule->is_fitted && rule->experience > 0 && (!best || rule->fitness > best->fitness) &&
+            (*acceptance)(*rule, X, y))
+            best = rule;
     };
 
     fit_at_origin(*initial_rule);
+    consider(initial_rule);
     RulePtr elitist_rule = std::move(initial_rule);
     std::deque<RulePtr> elitists;  // sliding window of the last `delay` parents, only for '&'
     RulePtr best_parent = elitist_rule;  // '&': fittest parent so far (ties: the earliest)
@@ -105,6 +122,7 @@ RulePtr ES1xLambda::optimize_single(const Matrix& X, const Vector& y, RulePtr in
         for (size_t c = 0; c < lmbda; ++c) {
             RulePtr child = (*mutation)(*elitist_rule, rng);
             fit_at_origin(*child);
+            consider(child);
             if (child->is_fitted && child->experience > 0) children.push_back(std::move(child));
         }
         if (!children.empty()) {
@@ -127,11 +145,13 @@ RulePtr ES1xLambda::optimize_single(const Matrix& X, const Vector& y, RulePtr in
             if (no_improvement) return elitists.front();
         }
     }
+    if (archive_best) return best;
     return op == '&' ? best_parent : elitist_rule;
 }
 
 void ES1xLambda::write_params(Config& cfg, const std::string& prefix) const {
     write_common_params(cfg, prefix);
+    if (archive_best) cfg.add(prefix + "archive_best", archive_best);  // C++ extension; omitted at its default
     cfg.add(prefix + "delay", delay);
     cfg.add(prefix + "lmbda", lmbda);
     write_component(cfg, prefix + "mutation", mutation.get());
