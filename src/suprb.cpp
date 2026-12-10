@@ -108,12 +108,26 @@ void SupRB::log(const std::string& msg, int priority) const {
     if (verbose >= priority) std::cout << '[' << (step_ + 1) << '/' << n_iter << "] " << msg << std::endl;
 }
 
+size_t SupRB::checked_rule_capacity() const {
+    if (n_iter && n_rules > (std::numeric_limits<size_t>::max() - n_initial_rules) / n_iter)
+        throw std::invalid_argument("configured rule capacity overflows size_t");
+    const auto capacity = std::max<size_t>(1, n_initial_rules + n_iter * n_rules);
+    if (solution_composition && solution_composition->init) {
+        const auto* f = dynamic_cast<const ComplexitySolutionFitness*>(solution_composition->init->fitness.get());
+        if (f && f->complexity_reference && *f->complexity_reference < capacity)
+            throw std::invalid_argument("complexity_reference (" + std::to_string(*f->complexity_reference) +
+                                        ") is smaller than configured rule capacity (" + std::to_string(capacity) + ")");
+    }
+    return capacity;
+}
+
 SupRB& SupRB::fit(const Matrix& X, const Vector& y) {
     if (X.rows == 0 || X.cols == 0) throw std::invalid_argument("SupRB::fit: X must be a non-empty 2D matrix");
     if (X.rows != y.size()) throw std::invalid_argument("SupRB::fit: X and y have inconsistent numbers of samples");
     if (X.rows > std::numeric_limits<uint32_t>::max())
         throw std::invalid_argument("SupRB::fit: too many samples (match sets use 32-bit indices)");
     bounds_policy().validate();  // fail early rather than at the first predict()
+    const size_t capacity = checked_rule_capacity();
     task_ = task;
     if (task.is_classification()) {
         if (!task_.n_classes) {
@@ -186,7 +200,7 @@ SupRB& SupRB::fit(const Matrix& X, const Vector& y) {
     // Fresh pool; solutions and optimizers refer to it by pointer.
     pool_ = std::make_shared<Pool>();
     solution_composition->pool = pool_.get();
-    solution_composition->init->fitness->max_genome_length = std::max<size_t>(1, n_rules * n_iter + n_initial_rules);
+    solution_composition->init->fitness->max_genome_length = capacity;
     rule_discovery->pool = pool_.get();
 
     // Runs one phase; on an exception either rethrows or, like the reference,

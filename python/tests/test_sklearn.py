@@ -28,6 +28,7 @@ from suprb_cpp.optimizer.solution.ga import GeneticAlgorithm
 from suprb_cpp.optimizer.solution.ga.crossover import NPoint as GANPoint
 from suprb_cpp.optimizer.solution.spea2 import StrengthParetoEvolutionaryAlgorithm2
 from suprb_cpp.rule.initialization import MeanInit
+from suprb_cpp.solution.fitness import ComplexityEmary, ComplexityWu
 
 HAVE_SUPRB = importlib.util.find_spec("suprb") is not None
 # Set by the CI interop job: a missing or unusable reference fails instead of skipping.
@@ -89,6 +90,45 @@ def test_nested_params_clone():
     c = clone(m)
     assert c.get_params()["rule_discovery__mutation__sigma"] == 0.5
     assert c.rule_discovery is not m.rule_discovery
+
+
+_REF_KEY = "solution_composition__init__fitness__complexity_reference"
+
+
+@pytest.mark.parametrize("cls", [ComplexityWu, ComplexityEmary])
+@pytest.mark.parametrize("reference", [None, 16])
+def test_scalar_complexity_reference(data, cls, reference):
+    X, y = data
+    # Capacity is 8; the reference is deliberately different. Check every recorded iteration.
+    m = small(n_iter=2, n_rules=4).set_params(solution_composition__init__fitness=cls())
+    m.set_params(**{_REF_KEY: reference})
+    m = clone(m).fit(X, y)
+    h = m.history_
+    assert not m.is_error_ and np.any(h["complexity"] > 0)
+    a = m.solution_composition.init.fitness.alpha
+    accuracy = np.exp(-2 * h["error"])
+    simplicity = 1 - h["complexity"] / (8 if reference is None else reference)
+    expected = (a * accuracy + (1 - a) * simplicity if cls is ComplexityEmary else
+                (1 + a**2) * accuracy * simplicity / (a**2 * accuracy + simplicity))
+    np.testing.assert_allclose(h["fitness"], 100 * expected, rtol=1e-12)
+    text = m.to_json()
+    config = json.loads(text)["config"]
+    if reference is None:
+        assert _REF_KEY not in config
+    else:
+        assert config[_REF_KEY] == reference
+    loaded = suprb_cpp.json.loads(text)
+    assert loaded.get_params()[_REF_KEY] == reference
+    np.testing.assert_allclose(loaded.predict(X), m.predict(X), atol=1e-12)
+
+
+@pytest.mark.parametrize("reference", [0, -2, True, 16.0, "16", 2**100, 8])
+def test_invalid_complexity_reference_before_fit(data, reference):
+    # Including the initial rule, capacity is 9, so 8 is not a valid denominator.
+    m = small(n_iter=2, n_rules=4, n_initial_rules=1).set_params(**{_REF_KEY: reference})
+    with pytest.raises(ValueError, match="complexity_reference"):
+        m.fit(*data)
+    assert not hasattr(m, "model_")
 
 
 def test_default_objects_not_shared():

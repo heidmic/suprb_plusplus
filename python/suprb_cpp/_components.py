@@ -392,16 +392,24 @@ class PseudoBIC(Component):
 
 
 class ComplexityEmary(Component):
+    """Emary fitness; complexity_reference fixes the rule-count denominator (None: per fit)."""
+
     _suprb_name = "suprb.solution.fitness.ComplexityEmary"
 
-    def __init__(self, alpha: float = 0.85):
+    complexity_reference = None  # default for component pickles from before this parameter existed
+
+    def __init__(self, alpha: float = 0.85, complexity_reference: int | None = None):
         self._store(locals())
 
 
 class ComplexityWu(Component):
+    """Wu fitness; complexity_reference fixes the rule-count denominator (None: per fit)."""
+
     _suprb_name = "suprb.solution.fitness.ComplexityWu"
 
-    def __init__(self, alpha: float = 0.3):
+    complexity_reference = None  # default for older pickles
+
+    def __init__(self, alpha: float = 0.3, complexity_reference: int | None = None):
         self._store(locals())
 
 

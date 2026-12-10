@@ -13,6 +13,7 @@
 #include <pybind11/stl.h>
 
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -84,6 +85,16 @@ public:
         const long long v = integer(k, static_cast<long long>(def));
         if (v < 0) fail(k, "must be >= 0, got " + std::to_string(v));
         return static_cast<size_t>(v);
+    }
+    std::optional<size_t> optional_positive_count(const char* k) {
+        auto v = take(k);
+        if (!v || v->is_none()) return std::nullopt;
+        if (!is_int(*v)) fail(k, "expected a positive int or None");
+        int overflow = 0;
+        const auto n = PyLong_AsLongLongAndOverflow(v->ptr(), &overflow);
+        if (overflow || n < 1 || static_cast<unsigned long long>(n) > std::numeric_limits<size_t>::max())
+            fail(k, "expected a positive, representable integer");
+        return static_cast<size_t>(n);
     }
     /// A count (int >= 0) or the string "auto" (-> std::nullopt).
     std::optional<size_t> count_or_auto(const char* k, std::optional<size_t> def) {
@@ -505,10 +516,12 @@ const std::map<std::string, Factory>& registry() {
         // ---------------------------------------------------------------- solutions
         r["suprb.solution.fitness.PseudoBIC"] = no_params<PseudoBIC>();
         r["suprb.solution.fitness.ComplexityEmary"] = [](Spec& s) -> std::shared_ptr<Component> {
-            return std::make_shared<ComplexityEmary>(s.real("alpha", ComplexityEmary().alpha));
+            return std::make_shared<ComplexityEmary>(s.real("alpha", ComplexityEmary().alpha),
+                                                     s.optional_positive_count("complexity_reference"));
         };
         r["suprb.solution.fitness.ComplexityWu"] = [](Spec& s) -> std::shared_ptr<Component> {
-            return std::make_shared<ComplexityWu>(s.real("alpha", ComplexityWu().alpha));
+            return std::make_shared<ComplexityWu>(s.real("alpha", ComplexityWu().alpha),
+                                                  s.optional_positive_count("complexity_reference"));
         };
         r["suprb.solution.fitness.NormalizedMOSolutionFitness"] = no_params<NormalizedMOSolutionFitness>();
         r["suprb.solution.initialization.ZeroInit"] = [](Spec& s) -> std::shared_ptr<Component> {
@@ -693,6 +706,7 @@ public:
         est_->n_iter = n_iter;
         est_->n_initial_rules = n_initial_rules;
         est_->n_rules = n_rules;
+        est_->checked_rule_capacity();  // config errors must precede Python's graceful-exit fit handler
         est_->random_state = random_state;
         est_->verbose = verbose;
         est_->n_jobs = n_jobs;

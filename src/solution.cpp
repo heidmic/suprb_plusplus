@@ -126,10 +126,22 @@ double PseudoBIC::scalar(const Solution& s) const {
     return -(N * pmath::log(s.error) + static_cast<double>(s.complexity) * pmath::log(N));
 }
 
+ComplexitySolutionFitness::ComplexitySolutionFitness(double alpha, std::optional<size_t> reference)
+    : alpha(alpha), complexity_reference(reference) {
+    // JSON configuration integers are signed 64-bit values.
+    if (reference && (*reference == 0 || *reference > static_cast<size_t>(std::numeric_limits<int64_t>::max())))
+        throw std::invalid_argument("complexity_reference must be a positive, representable configuration integer");
+}
+
+void ComplexitySolutionFitness::write_params(Config& cfg, const std::string& prefix) const {
+    cfg.add(prefix + "alpha", alpha);
+    if (complexity_reference) cfg.add(prefix + "complexity_reference", *complexity_reference);
+}
+
 double ComplexitySolutionFitness::scalar(const Solution& s) const {
-    return combine(pseudo_accuracy(s.error),
-                   c_norm(static_cast<double>(s.complexity), static_cast<double>(max_genome_length))) *
-           100.0;
+    const auto denominator = complexity_reference.value_or(max_genome_length);
+    const double simplicity = c_norm(static_cast<double>(s.complexity), static_cast<double>(denominator));
+    return combine(pseudo_accuracy(s.error), simplicity) * 100.0;
 }
 
 double NormalizedMOSolutionFitness::scalar(const Solution&) const {
