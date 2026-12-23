@@ -120,6 +120,12 @@ void test_matching_and_model() {
     auto nm = std::make_shared<const FeatureSchema>(2, std::vector<size_t>{1}, std::vector<uint32_t>{6},
                                                     UnknownCategory::NoMatch);
     Rule r = mixed_rule(dc, {0, 2, 5});
+    Rule fixed = r;
+    fixed.bounds.lower[0] = fixed.bounds.upper[0] = 0.0;
+    fixed.input_space = std::make_shared<Bounds>(fixed.bounds);
+    CHECK(fixed.space_volume() == 1 && fixed.volume() == 0.5 && fixed.volume_share() == 0.5);
+    fixed.bounds.lower[0] = fixed.bounds.upper[0] = 1.0;
+    CHECK(fixed.volume_share() == 0.0);
     const double in[2] = {0.1, 2}, wrong_cat[2] = {0.1, 1}, out_num[2] = {0.9, 2}, unknown[2] = {0.1, 7},
                  nan_cat[2] = {0.1, std::nan("")};
     CHECK(r.matches(in) && !r.matches(wrong_cat) && !r.matches(out_num));

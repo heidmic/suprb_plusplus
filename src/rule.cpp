@@ -12,7 +12,7 @@ double PseudoAccuracy::operator()(const Rule& rule) const { return pseudo_accura
 
 double VolumeRuleFitness::operator()(const Rule& rule) const {
     if (!rule.input_space) throw std::logic_error("VolumeRuleFitness: rule has no input space");
-    const double volume_share = rule.volume() / rule.space_volume();
+    const double volume_share = rule.volume_share();
     return combine(pseudo_accuracy(rule.error, 2.0), volume_share) * 100.0;
 }
 

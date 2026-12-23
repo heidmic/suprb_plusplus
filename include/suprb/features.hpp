@@ -141,9 +141,29 @@ struct FeatureSchema {
 
 using SchemaPtr = std::shared_ptr<const FeatureSchema>;
 
-/// Input-space volume used to normalise rule volumes (numeric dimensions only if a schema is given).
+/// Measure boxes on the support of the training space. A constant numeric
+/// axis is a point mass, NOT a reason to discard zero-width intervals on
+/// varying axes. Keep Bounds::volume() as ordinary geometric volume.
+inline double support_volume(const Bounds& box, const Bounds& space, const FeatureSchema* schema,
+                             bool relative = false) {
+    if (box.dims() != space.dims()) throw std::invalid_argument("volume: dimension mismatch");
+    double v = 1.0;
+    auto factor = [&](size_t j) {
+        const double lo = space.lower[j], hi = space.upper[j];
+        if (lo == hi) return box.lower[j] <= lo && lo <= box.upper[j] ? 1.0 : 0.0;
+        const double width = box.upper[j] - box.lower[j];
+        return relative ? width / (hi - lo) : width;
+    };
+    if (schema) {
+        for (size_t j : schema->numeric) v *= factor(j);
+    } else {
+        for (size_t j = 0; j < space.dims(); ++j) v *= factor(j);
+    }
+    return v;
+}
+
 inline double space_volume(const Bounds& b, const FeatureSchema* schema) {
-    return schema ? schema->numeric_volume(b) : b.volume();
+    return support_volume(b, b, schema);
 }
 
 }  // namespace suprb
