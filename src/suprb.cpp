@@ -78,7 +78,6 @@ void SupRB::record(const Vector& y, size_t requested, size_t accepted, double rd
         // (union of the rules' match bitsets); volume is relative to the input space.
         const size_t n = y.size();
         std::vector<uint64_t> covered((n + 63) / 64, 0);
-        const double space = space_volume(*input_space_, schema_.get());
         double exp_sum = 0.0, vol_sum = 0.0;
         size_t n_rules_el = 0;
         for (size_t i = 0; i < el->genome.size() && i < pool_->size(); ++i) {
@@ -86,7 +85,7 @@ void SupRB::record(const Vector& y, size_t requested, size_t accepted, double rd
             const Rule& rule = *(*pool_)[i];
             ++n_rules_el;
             exp_sum += rule.experience;
-            vol_sum += rule.volume();
+            vol_sum += rule.volume_share();
             for (size_t w = 0; w < covered.size() && w < rule.match_bits.size(); ++w) covered[w] |= rule.match_bits[w];
         }
         size_t hits = 0;
@@ -94,7 +93,7 @@ void SupRB::record(const Vector& y, size_t requested, size_t accepted, double rd
         r.coverage = n ? static_cast<double>(hits) / static_cast<double>(n) : 0.0;
         if (n_rules_el) {
             r.mean_experience = exp_sum / static_cast<double>(n_rules_el);
-            if (space > 0.0) r.mean_volume = vol_sum / static_cast<double>(n_rules_el) / space;
+            r.mean_volume = vol_sum / static_cast<double>(n_rules_el);
         }
     }
     if (auto mo = std::dynamic_pointer_cast<sc::MOSolutionComposition>(solution_composition)) {

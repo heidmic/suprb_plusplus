@@ -224,6 +224,48 @@ struct GenerationMutation : rd::RuleMutation {
     std::string class_name() const override { return "test.GenerationMutation"; }
 };
 
+void test_support_volume() {
+    auto space = std::make_shared<Bounds>(box({2, -2}, {2, 2}));
+    Rule r(box({2, -1}, {2, 1}), space, Ridge(0.01), std::make_shared<VolumeWu>());
+    r.error = 0.25;
+    CHECK(space->volume() == 0 && r.space_volume() == 4 && r.volume() == 2);
+    CHECK(r.volume_share() == 0.5);
+    CHECK(VolumeWu()(r) == 100 * wu(0.05, pseudo_accuracy(r.error), 0.5));
+    CHECK(VolumeEmary()(r) == 100 * emary(0.99, pseudo_accuracy(r.error), 0.5));
+    r.bounds = box({1, -1}, {3, 1});
+    CHECK(r.volume_share() == 0.5);
+    r.bounds.lower[0] = 2.5;
+    CHECK(r.volume_share() == 0);
+    r.bounds = box({2, 0}, {2, 0});
+    CHECK(r.volume_share() == 0 && VolumeWu()(r) == 0);
+    CHECK(VolumeWu().combine(0, 0) == 0 && VolumeWu(0).combine(0.5, 0) == 0.5);
+    for (double side : {1e-200, 1e200}) {
+        r.input_space = std::make_shared<Bounds>(box({0, 0}, {side, side}));
+        r.bounds = box({0, 0}, {side / 2, side});
+        CHECK(r.volume_share() == 0.5 && std::isfinite(VolumeWu()(r)));
+    }
+    // All axes constant: genuine fit and a flat fitness plateau. With NaN
+    // the '&' comparison never succeeds and all 30 generations run.
+    struct Counter : GenerationMutation {
+        mutable size_t calls = 0;
+        RulePtr operator()(const Rule& parent, Rng& rng) const override {
+            ++calls;
+            return GenerationMutation::operator()(parent, rng);
+        }
+    };
+    Matrix X(4, 2, 2.0);
+    auto fixed = std::make_shared<Bounds>(estimate_bounds(X));
+    auto start = std::make_shared<Rule>(*fixed, fixed, Ridge(0.01), std::make_shared<VolumeWu>());
+    auto count = std::make_shared<Counter>();
+    rd::ES1xLambda es(30, 1, '&', 3);
+    es.mutation = count;
+    es.set_bounds_if_missing(fixed);
+    Rng rng(3);
+    auto best = es.optimize_single(X, Vector{0, 1, 0, 1}, start, Vector{2, 2}, rng);
+    CHECK(best->space_volume() == 1 && best->volume_share() == 1);
+    CHECK(std::isfinite(best->fitness) && count->calls == 3);
+}
+
 /// Fitness of generation g is script[g] (0 beyond the script).
 struct ScriptedFitness : RuleFitness {
     explicit ScriptedFitness(std::vector<double> script) : script(std::move(script)) {}
@@ -964,6 +1006,7 @@ int main() {
     test_complexity_reference<ComplexityWu>();
     test_complexity_reference<ComplexityEmary>();
     test_mutations(X, y);
+    test_support_volume();
     test_es_origin();
     test_es_and(X, y);
     test_inits();

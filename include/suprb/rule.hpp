@@ -61,7 +61,11 @@ struct VolumeEmary : VolumeRuleFitness {
 /// Default rule fitness of SupRB.
 struct VolumeWu : VolumeRuleFitness {
     explicit VolumeWu(double alpha = 0.05) : VolumeRuleFitness(alpha) {}
-    double combine(double x1, double x2) const override { return wu(alpha, x1, x2); }
+    double combine(double x1, double x2) const override {
+        // Continuous extension for zero share and underflowed accuracy.
+        if (x2 == 0.0) return alpha == 0.0 ? x1 : 0.0;
+        return wu(alpha, x1, x2);
+    }
     std::string class_name() const override { return "suprb.rule.fitness.VolumeWu"; }
 };
 
@@ -107,12 +111,18 @@ public:
     /// recomputed because it depends on the (possibly changed) volume.
     Rule& fit(const Matrix& X, const Vector& y);
 
-    /// Numeric volume times the admitted share |mask| / k of every categorical feature.
+    /// Numeric support volume times the admitted fraction of each category mask.
     double volume() const {
-        if (!schema) return bounds.volume();
-        double v = schema->numeric_volume(bounds);
-        for (const auto& m : categories) v *= static_cast<double>(m.count()) / static_cast<double>(m.k);
-        return v;
+        if (!input_space) return with_categories(schema ? schema->numeric_volume(bounds) : bounds.volume());
+        return with_categories(support_volume(bounds, *input_space, schema.get()));
+    }
+    /// Divide per axis only when products lose range. Preserve the original
+    /// arithmetic (including rounding) for ordinary training spaces.
+    double volume_share() const {
+        if (!input_space) throw std::logic_error("volume_share: rule has no input space");
+        const double total = space_volume(), part = volume();
+        if (std::isnormal(total) && std::isnormal(part)) return part / total;
+        return with_categories(support_volume(bounds, *input_space, schema.get(), true));
     }
     /// Volume of the input space this rule's volume is normalised by.
     double space_volume() const { return suprb::space_volume(*input_space, schema.get()); }
@@ -184,6 +194,11 @@ public:
 
 private:
     /// Closed interval test of dimension i (false for NaN).
+    double with_categories(double v) const {
+        if (schema)
+            for (const auto& m : categories) v *= static_cast<double>(m.count()) / static_cast<double>(m.k);
+        return v;
+    }
     bool in_interval(size_t i, double v) const { return bounds.lower[i] <= v && v <= bounds.upper[i]; }
     /// Does the mask of categorical feature p admit category `code` (-1: unknown)?
     bool admits(size_t p, int64_t code) const {
